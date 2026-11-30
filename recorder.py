@@ -414,6 +414,25 @@ class Recorder:
             wf.writeframes(audio_data.tobytes())
         return buf.getvalue()
 
+    def salvage(self) -> bytes:
+        """WAV bytes of what was captured so far, read without the lock.
+
+        Used only when `stop()` is wedged inside CoreAudio and the process is
+        about to re-exec: the wedged call holds `_lock`, but the audio callback
+        has already filled `_frames`, which `stop()` only clears after the
+        stream closes. Without this the whole dictation is lost (#998)."""
+        frames = list(self._frames)
+        if not frames:
+            return b""
+        audio_data = np.concatenate(frames, axis=0)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(CHANNELS)
+            wf.setsampwidth(2)
+            wf.setframerate(SAMPLE_RATE)
+            wf.writeframes(audio_data.tobytes())
+        return buf.getvalue()
+
     def _probe_callback(self, indata, frames, time_info, status):
         if self._recording:
             self._probe_frames.append(indata.copy())

@@ -15,6 +15,8 @@ from names import correct_names, load_replacements
 from utils import _log as _log_base, STATE_DIR
 
 FAILED_DIR = os.path.join(STATE_DIR, "failed")
+# The .error text of a dictation saved just before a re-exec (#998).
+SALVAGE_MARK = "salvaged: recorder.stop wedged before re-exec"
 PROPER_NOUNS_PATH = os.path.join(STATE_DIR, "proper_nouns.txt")
 
 # Parakeet TDT 0.6B v2, English-only (Jarvis #769). Every active Mac dictation
@@ -229,7 +231,7 @@ class Transcriber:
         self._names = _load_proper_nouns()
         self._replacements = load_replacements()
 
-    def transcribe(self, wav_bytes: bytes, callback=None):
+    def transcribe(self, wav_bytes: bytes, callback=None, save_on_fail=True):
         """Transcribe WAV bytes with Parakeet.
 
         callback(text, error) is called when done.
@@ -244,9 +246,9 @@ class Transcriber:
                 daemon=True,
             ).start()
         else:
-            return self._do_transcribe_sync(wav_bytes)
+            return self._do_transcribe_sync(wav_bytes, save_on_fail)
 
-    def _do_transcribe_sync(self, wav_bytes):
+    def _do_transcribe_sync(self, wav_bytes, save_on_fail=True):
         """Synchronous transcription. Audio is decoded in memory; no disk round-trip."""
         try:
             if self._model is None:
@@ -268,12 +270,14 @@ class Transcriber:
             if text:
                 return text, None
             else:
-                self._save_failed(wav_bytes, "No speech detected")
+                if save_on_fail:
+                    self._save_failed(wav_bytes, "No speech detected")
                 return None, "No speech detected"
         except Exception as e:
             _log(f"Transcription error: {e}")
             error_msg = str(e)
-            self._save_failed(wav_bytes, error_msg)
+            if save_on_fail:
+                self._save_failed(wav_bytes, error_msg)
             return None, error_msg
         finally:
             # Release MLX workspace buffers. Weights stay warm; only transient
@@ -325,6 +329,31 @@ class Transcriber:
                     callback(fname, None, error)
 
         return results
+
+    def salvaged_paths(self) -> list:
+        """WAV paths in the failed folder saved by a pre-re-exec salvage (#998)."""
+        if not os.path.exists(FAILED_DIR):
+            return []
+        paths = []
+        for fname in sorted(os.listdir(FAILED_DIR)):
+            if not fname.endswith(".wav"):
+                continue
+            wav_path = os.path.join(FAILED_DIR, fname)
+            try:
+                with open(wav_path.replace(".wav", ".error")) as f:
+                    if f.read().strip() == SALVAGE_MARK:
+                        paths.append(wav_path)
+            except OSError:
+                continue
+        return paths
+
+    def discard_failed(self, wav_path: str):
+        """Remove a failed recording and its .error once it has been recovered."""
+        for path in (wav_path, wav_path.replace(".wav", ".error")):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
     def get_failed_count(self) -> int:
         """Return number of failed recordings waiting for retry."""

@@ -31,7 +31,7 @@ from recorder import (
     DEFAULT_MIC_PREFERENCE,
 )
 from room_check import voice_to_noise_db, next_choice
-from transcriber import Transcriber
+from transcriber import SALVAGE_MARK, Transcriber
 from overlay import RecordingOverlay
 from hotkey import HotkeyListener
 from transition import (
@@ -171,6 +171,9 @@ class VoiceClipApp(rumps.App):
         # Load the speech model now, off the main thread, so the first dictation
         # after a start or re-exec does not wait ~4 s for it (#769).
         threading.Thread(target=self.transcriber._ensure_init, daemon=True).start()
+        # A dictation saved just before a re-exec is transcribed and put on the
+        # clipboard as soon as the model is ready (#998).
+        threading.Thread(target=self._recover_salvaged, daemon=True).start()
         _log("init: transcriber done")
         self._key_pressed = False
         # Recording state machine. mode: None (idle) | "hold" (classic hold Right-Cmd,
@@ -662,6 +665,8 @@ class VoiceClipApp(rumps.App):
                     log.error(f"Native audio call '{name}' wedged {wedged_for:.0f}s "
                               "— re-execing to recover (#333)")
                     _log(f"Native audio call '{name}' wedged {wedged_for:.0f}s — re-execing")
+                    if name == "recorder.stop":
+                        self._salvage_recording()
                     self._reexec()  # never returns
 
                 action = self._stuck_recovery_action()
@@ -698,6 +703,47 @@ class VoiceClipApp(rumps.App):
                 "transcription — escalating to re-exec (jarvis-system #6)")
             _log(f"{self._consecutive_resets} consecutive gate-resets — re-execing")
             self._reexec()  # never returns
+
+    def _salvage_recording(self):
+        """Save the dictation in progress before a re-exec throws it away (#998).
+
+        A wedged `recorder.stop` used to cost the whole recording: on 29 and 30
+        Nov holds of 37 s and 65 s vanished. The audio is written to the failed
+        folder with SALVAGE_MARK, and `_recover_salvaged` picks it up after the
+        restart."""
+        try:
+            wav_bytes = self.recorder.salvage()
+            if wav_bytes:
+                self.transcriber._save_failed(wav_bytes, SALVAGE_MARK)
+                _log(f"salvage: saved {len(wav_bytes)} bytes before re-exec")
+        except Exception as e:
+            log.error(f"salvage failed: {e}", exc_info=True)
+            _log(f"salvage failed: {e}")
+
+    def _recover_salvaged(self):
+        """Transcribe dictations saved by `_salvage_recording`, copy the text to
+        the clipboard and say so. Left in the failed folder if transcription fails."""
+        try:
+            pending = self.transcriber.salvaged_paths()
+            if not pending:
+                return
+            self.transcriber._ensure_init()
+            texts = []
+            for wav_path in pending:
+                with open(wav_path, "rb") as f:
+                    text, error = self.transcriber.transcribe(f.read(), save_on_fail=False)
+                if text and not error:
+                    texts.append(text)
+                    self.transcriber.discard_failed(wav_path)
+            if texts:
+                joined = " ".join(texts)
+                _copy_to_clipboard(joined)
+                _log(f"salvage: recovered {len(texts)} dictation(s) to the clipboard")
+                self._notify("Dictation recovered", "VoiceClip restarted mid-dictation. The text is on your clipboard.")
+            self._update_failed_count()
+        except Exception as e:
+            log.error(f"salvage recovery failed: {e}", exc_info=True)
+            _log(f"salvage recovery failed: {e}")
 
     def _reexec(self):
         """Replace this wedged process image with a fresh one — the automatic
