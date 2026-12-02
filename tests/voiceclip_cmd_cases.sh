@@ -37,14 +37,18 @@ check() { # check <label> <expected> <actual>
 }
 reset_state() { rm -f "$STATE"/{closed,closed.tmp,voiceclip.pid,launchctl.calls}; }
 calls() { cat "$STATE/launchctl.calls" 2>/dev/null; }
-alive() { ps -p "$1" >/dev/null 2>&1 && echo alive || echo dead; }
+alive() { ps -p "$1" -o stat= 2>/dev/null | grep -qv Z && echo alive || echo dead; }
 
-# A process whose command line looks like the real app. See watchdog_sh_cases.sh
-# for why stdout and stderr are redirected.
-fake_app() { bash -c 'exec -a "python main.py" sleep 120' >/dev/null 2>&1 & echo $!; }
+# A process that looks like the real app AND, like it, holds the pidfile open
+# read-write (fd 7, inherited across the exec). See watchdog_sh_cases.sh for why
+# stdout and stderr are redirected.
+fake_app() { bash -c 'exec 7<>"$0"; exec -a "python main.py" sleep 120' "$STATE/voiceclip.pid" >/dev/null 2>&1 & echo $!; }
 # The same, but it ignores SIGTERM, like a wedged run loop (#333). SIG_IGN
 # survives exec, so the sleep inherits it.
-fake_wedged_app() { bash -c 'trap "" TERM; exec -a "python main.py" sleep 120' >/dev/null 2>&1 & echo $!; }
+fake_wedged_app() { bash -c 'trap "" TERM; exec 7<>"$0"; exec -a "python main.py" sleep 120' "$STATE/voiceclip.pid" >/dev/null 2>&1 & echo $!; }
+# Right command line, no hold on the pidfile: a stale pid reused by another
+# `python main.py`. It must never be killed or reported as running.
+fake_impostor() { bash -c 'exec -a "python main.py" sleep 120' >/dev/null 2>&1 & echo $!; }
 
 UID_NOW=$(id -u)
 
@@ -149,6 +153,37 @@ check "exit code" 0 "$rc"
 check "command installed, executable" "yes" "$([ -x "$HOME/.local/bin/voiceclip" ] && echo yes || echo no)"
 check "plugin installed, executable" "yes" "$([ -x "$PLUGDIR/voiceclip-closed.10s.sh" ] && echo yes || echo no)"
 check "installed command works" "down" "$(rm -f "$STATE/closed"; "$HOME/.local/bin/voiceclip" status)"
+
+echo "== 15. stale pid reused by another 'python main.py' -> not running, never killed =="
+reset_state
+pid=$(fake_impostor); echo "$pid" > "$STATE/voiceclip.pid"
+check "status: down, not running" "down" "$(bash "$VC" status)"
+err=$(VOICECLIP_STOP_WAIT=1 bash "$VC" off 2>&1 >/dev/null); rc=$?
+check "off: exit code" 0 "$rc"
+check "off: flag written" "yes" "$([ -f "$STATE/closed" ] && echo yes || echo no)"
+check "off: impostor untouched" "alive" "$(alive "$pid")"
+check "off: says it killed nothing" "yes" "$(echo "$err" | grep -q 'killed nothing' && echo yes || echo no)"
+check "off: launchd not asked to stop anything" "" "$(calls)"
+check "status after off: closed" "closed" "$(bash "$VC" status)"
+check "SwiftBar item shows" "yes" "$(VOICECLIP_CMD="$VC" bash "$PLUGIN" | grep -q 'param1=on' && echo yes || echo no)"
+check "on: kickstarts (the impostor is not VoiceClip)" "starting" "$(bash "$VC" on)"
+kill "$pid" 2>/dev/null
+
+echo "== 16. lsof unavailable -> identity unknown: off writes the flag, kills nothing =="
+reset_state
+mkdir -p "$SANDBOX/nolsof"
+printf '#!/bin/bash\nexit 1\n' > "$SANDBOX/nolsof/lsof"; chmod +x "$SANDBOX/nolsof/lsof"
+pid=$(fake_app); echo "$pid" > "$STATE/voiceclip.pid"
+err=$(PATH="$SANDBOX/nolsof:$PATH" VOICECLIP_STOP_WAIT=1 bash "$VC" off 2>&1 >/dev/null); rc=$?
+check "exit code" 0 "$rc"
+check "flag written" "yes" "$([ -f "$STATE/closed" ] && echo yes || echo no)"
+check "process untouched" "alive" "$(alive "$pid")"
+check "says it killed nothing" "yes" "$(echo "$err" | grep -q 'killed nothing' && echo yes || echo no)"
+kill "$pid" 2>/dev/null
+
+echo "== 17. SwiftBar plugin calls the command by its full path =="
+check "absolute default path" "yes" "$(grep -qF 'VC="${VOICECLIP_CMD:-$HOME/.local/bin/voiceclip}"' "$PLUGIN" && echo yes || echo no)"
+check "bash= gets the full path" "yes" "$(grep -qF 'bash=\"$VC\"' "$PLUGIN" && echo yes || echo no)"
 
 echo
 echo "passed=$pass failed=$fail"

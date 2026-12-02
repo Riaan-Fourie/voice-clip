@@ -47,14 +47,23 @@ check() { # check <label> <expected> <actual>
   else echo "  FAIL — $1 (expected '$2', got '$3')"; fail=$((fail+1)); fi
 }
 relaunches() { [ -f "$STATE/relaunch.calls" ] && wc -l < "$STATE/relaunch.calls" | tr -d ' ' || echo 0; }
-reset_state() { rm -f "$STATE"/{relaunch.calls,watchdog.laststart,heartbeat,voiceclip.pid,watchdog.log,closed,watchdog.closed-seen}; }
+reset_state() { rm -f "$STATE"/{relaunch.calls,watchdog.laststart,heartbeat,voiceclip.pid,watchdog.log,closed,watchdog.closed-seen,watchdog.closed-alive}; }
 closed_logs() { local n; n=$(grep -c "closed on purpose" "$STATE/watchdog.log" 2>/dev/null); echo "${n:-0}"; }
 
 # A process whose command line looks like the real app, so running_pid() matches.
 # stdout/stderr MUST be redirected: a background child inheriting the command
 # substitution's pipe keeps it open, so `pid=$(fake_app)` would block until the
 # sleep finished rather than returning immediately.
-fake_app() { bash -c 'exec -a "python main.py" sleep 120' >/dev/null 2>&1 & echo $!; }
+#
+# Like the real app, it holds the pidfile open read-write (fd 7, inherited across
+# the exec), which is how the watchdog confirms who VoiceClip is (#1107).
+fake_app() { bash -c 'exec 7<>"$0"; exec -a "python main.py" sleep 120' "$STATE/voiceclip.pid" >/dev/null 2>&1 & echo $!; }
+# The same, but it ignores SIGTERM like a wedged run loop. SIG_IGN survives exec.
+fake_wedged_app() { bash -c 'trap "" TERM; exec 7<>"$0"; exec -a "python main.py" sleep 120' "$STATE/voiceclip.pid" >/dev/null 2>&1 & echo $!; }
+# A process that only LOOKS like VoiceClip: right command line, no hold on the
+# pidfile. What a stale pid reused by another `python main.py` looks like.
+fake_impostor() { bash -c 'exec -a "python main.py" sleep 120' >/dev/null 2>&1 & echo $!; }
+alive() { ps -p "$1" -o stat= 2>/dev/null | grep -qv Z && echo alive || echo dead; }
 
 echo "== 1. no pidfile → relaunch =="
 reset_state
@@ -180,6 +189,51 @@ pid=$(fake_app); echo "$pid" > "$STATE/voiceclip.pid"
 kill -9 "$pid" 2>/dev/null; sleep 0.2
 bash "$WD" >/dev/null 2>&1
 check "relaunched" 1 "$(relaunches)"
+
+echo "== 16. closed but still running on two polls -> ended on the second, no relaunch, logged once (#1107) =="
+reset_state
+pid=$(fake_app); echo "$pid" > "$STATE/voiceclip.pid"
+echo "$(date +%s) $pid" > "$STATE/heartbeat"
+echo "closed on purpose: Quit from the VoiceClip menu" > "$STATE/closed"
+bash "$WD" >/dev/null 2>&1
+check "first poll: left alone (a Quit may be in flight)" "alive" "$(alive "$pid")"
+VOICECLIP_STOP_WAIT=2 bash "$WD" >/dev/null 2>&1
+check "second poll: ended" "dead" "$(alive "$pid")"
+check "no relaunch" 0 "$(relaunches)"
+check "logged the end once" 1 "$(grep -c 'still running while closed on purpose' "$STATE/watchdog.log")"
+bash "$WD" >/dev/null 2>&1
+check "third poll: nothing more logged" 1 "$(grep -c 'still running while closed on purpose' "$STATE/watchdog.log")"
+kill -9 "$pid" 2>/dev/null
+
+echo "== 17. closed, still running and ignoring SIGTERM -> SIGKILL on the second poll (#1107) =="
+reset_state
+pid=$(fake_wedged_app); echo "$pid" > "$STATE/voiceclip.pid"
+echo "closed on purpose: voiceclip off" > "$STATE/closed"
+sleep 0.3
+bash "$WD" >/dev/null 2>&1
+VOICECLIP_STOP_WAIT=1 bash "$WD" >/dev/null 2>&1
+check "wedged process killed" "dead" "$(alive "$pid")"
+check "no relaunch" 0 "$(relaunches)"
+kill -9 "$pid" 2>/dev/null
+
+echo "== 18. closed, stale pid now used by another 'python main.py' -> never killed (#1107) =="
+reset_state
+pid=$(fake_impostor); echo "$pid" > "$STATE/voiceclip.pid"
+echo "closed on purpose: voiceclip off" > "$STATE/closed"
+bash "$WD" >/dev/null 2>&1
+VOICECLIP_STOP_WAIT=1 bash "$WD" >/dev/null 2>&1
+check "impostor untouched" "alive" "$(alive "$pid")"
+check "no relaunch" 0 "$(relaunches)"
+kill "$pid" 2>/dev/null
+
+echo "== 19. not closed, stale pid used by an impostor with a stale heartbeat -> relaunch, impostor not killed (#1107) =="
+reset_state
+pid=$(fake_impostor); echo "$pid" > "$STATE/voiceclip.pid"
+echo "$(( $(date +%s) - 600 )) $pid" > "$STATE/heartbeat"
+bash "$WD" >/dev/null 2>&1
+check "relaunched (VoiceClip is not running)" 1 "$(relaunches)"
+check "impostor untouched" "alive" "$(alive "$pid")"
+kill "$pid" 2>/dev/null
 
 echo
 echo "passed=$pass failed=$fail"

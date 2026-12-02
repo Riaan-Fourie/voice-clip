@@ -25,6 +25,15 @@
 # it, this job could not tell a deliberate quit from a crash, and it brought every
 # Quit back within minutes. A flag older than the last boot does not count: the
 # flag does not survive a restart, and VoiceClip removes it when it starts.
+#
+# Closed means down. If VoiceClip is still alive while closed on two polls in a
+# row (a Quit that never exited, a failed `voiceclip off`), this job ends it and
+# does not relaunch. Otherwise a later wedge in that process would have no
+# recovery, and the SwiftBar item would stay hidden because status says running.
+#
+# "Running" means the process that holds VoiceClip's lock on the pidfile, never
+# just a pid with "main.py" in its command line: a stale pid can belong to
+# another process by now, and this job kills.
 
 set -uo pipefail
 
@@ -37,6 +46,15 @@ CLOSED_FLAG="$STATE/closed"
 # Holds the mtime of the flag this job last logged, so "closed on purpose" is
 # logged once per close, not on every 120s poll.
 CLOSED_SEEN="$STATE/watchdog.closed-seen"
+# Holds the pid seen alive while closed on the previous poll. The same pid on
+# the next poll is ended.
+CLOSED_ALIVE="$STATE/watchdog.closed-alive"
+# Seconds to wait for SIGTERM before SIGKILL when ending a closed VoiceClip.
+STOP_WAIT="${VOICECLIP_STOP_WAIT:-8}"
+
+# launchd gives jobs /usr/bin:/bin:/usr/sbin:/sbin, but say so: lsof and sysctl
+# live in /usr/sbin. Appended, so a test's stubs earlier in PATH still win.
+export PATH="$PATH:/usr/bin:/bin:/usr/sbin:/sbin"
 
 # A heartbeat older than this means the run loop is wedged, not just busy. The app
 # stamps it every 5s, so 90s is ~18 missed beats — far outside any legitimate pause
@@ -48,14 +66,40 @@ RELAUNCH_COOLDOWN=600
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$STATE/watchdog.log"; }
 
-# Echo the live VoiceClip pid, or return 1 if it isn't running.
+# Pids that have the pidfile open read-write. VoiceClip opens it O_RDWR and holds
+# the flock on that fd for its whole life (main.py, _check_single_instance). A
+# reader such as `cat` opens it read-only and is not listed. lsof cannot show the
+# flock itself on macOS, so the read-write fd is the mark of the lock holder.
+lock_fd_pids() {
+  lsof -w -F pa -- "$PIDFILE" 2>/dev/null | awk '/^p/ { p = substr($0, 2) } /^au/ { print p }'
+}
+
+# Echo the live VoiceClip pid, or return 1 if it isn't running (#1107). Confirmed
+# two ways: the pid VoiceClip wrote into the pidfile after taking the lock, and a
+# process with that pid holding the pidfile open read-write. A stale pid now used
+# by some other process fails the second test. The argv is a bare relative
+# `main.py`, so a name match proves nothing.
 running_pid() {
   [ -f "$PIDFILE" ] || return 1
   local pid
-  pid=$(cat "$PIDFILE" 2>/dev/null) || return 1
+  pid=$(tr -dc '0-9' < "$PIDFILE" 2>/dev/null)
   [ -n "$pid" ] || return 1
-  ps -p "$pid" -o command= 2>/dev/null | grep -q "main.py" || return 1
+  kill -0 "$pid" 2>/dev/null || return 1   # dead: no need to ask lsof
+  lock_fd_pids | grep -qx "$pid" || return 1
   echo "$pid"
+}
+
+# End a confirmed VoiceClip pid: SIGTERM, then SIGKILL after STOP_WAIT seconds.
+end_process() {
+  local pid=$1 waited=0
+  kill -TERM "$pid" 2>/dev/null
+  while [ "$(running_pid)" = "$pid" ] && [ "$waited" -lt "$STOP_WAIT" ]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  # Confirm it again before SIGKILL: still the lock holder, not a reused pid.
+  [ "$(running_pid)" = "$pid" ] && kill -9 "$pid" 2>/dev/null
+  return 0
 }
 
 # True if we are outside the relaunch cooldown. Checked BEFORE killing a wedged
@@ -159,9 +203,22 @@ if closed_on_purpose; then
     log "voiceclip closed on purpose ($CLOSED_FLAG), not relaunching until it is opened again"
     echo "$flag_mtime" > "$CLOSED_SEEN"
   fi
+  # Closed means down. One poll alive may be a Quit still in flight; the same
+  # pid alive on the next poll is ended. Never relaunched.
+  if pid=$(running_pid); then
+    if [ "$(cat "$CLOSED_ALIVE" 2>/dev/null)" = "$pid" ]; then
+      log "voiceclip pid $pid still running while closed on purpose, two polls in a row, ending it (no relaunch)"
+      end_process "$pid"
+      rm -f "$CLOSED_ALIVE"
+    else
+      echo "$pid" > "$CLOSED_ALIVE"
+    fi
+  else
+    rm -f "$CLOSED_ALIVE"
+  fi
   exit 0
 fi
-rm -f "$CLOSED_SEEN"
+rm -f "$CLOSED_SEEN" "$CLOSED_ALIVE"
 
 # --- 1. EXISTENCE ------------------------------------------------------------
 if ! pid=$(running_pid); then

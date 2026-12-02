@@ -25,19 +25,38 @@ DOMAIN="gui/$(id -u)"
 # SIGTERM (GOTCHAS.md, #333). Kept under the 10s the acceptance criterion allows.
 STOP_WAIT="${VOICECLIP_STOP_WAIT:-8}"
 
+# SwiftBar and launchd give a short PATH. lsof and sysctl live in /usr/sbin.
+# Appended, so a test's stubs earlier in PATH still win.
+export PATH="$PATH:/usr/bin:/bin:/usr/sbin:/sbin"
+
 usage() {
   echo "usage: voiceclip on|off|status" >&2
   exit 2
 }
 
+# Pids that have the pidfile open read-write. VoiceClip opens it O_RDWR and holds
+# the flock on that fd for its whole life (main.py, _check_single_instance). A
+# reader such as `cat` opens it read-only and is not listed. lsof cannot show the
+# flock itself on macOS, so the read-write fd is the mark of the lock holder.
+lock_fd_pids() {
+  lsof -w -F pa -- "$PIDFILE" 2>/dev/null | awk '/^p/ { p = substr($0, 2) } /^au/ { print p }'
+}
+
+# The pid VoiceClip wrote into the pidfile, or nothing.
+pidfile_pid() {
+  [ -f "$PIDFILE" ] && tr -dc '0-9' < "$PIDFILE" 2>/dev/null
+}
+
 # Echo the live VoiceClip pid, or return 1 if it isn't running. Same test as
-# watchdog.sh: the pidfile names a live process whose command is main.py.
+# watchdog.sh: the pid in the pidfile must also hold the pidfile open
+# read-write, so a stale pid now used by another process never counts. The
+# argv is a bare relative `main.py`, so a name match proves nothing.
 running_pid() {
-  [ -f "$PIDFILE" ] || return 1
   local pid
-  pid=$(cat "$PIDFILE" 2>/dev/null) || return 1
+  pid=$(pidfile_pid)
   [ -n "$pid" ] || return 1
-  ps -p "$pid" -o command= 2>/dev/null | grep -q "main.py" || return 1
+  kill -0 "$pid" 2>/dev/null || return 1   # dead: no need to ask lsof
+  lock_fd_pids | grep -qx "$pid" || return 1
   echo "$pid"
 }
 
@@ -69,6 +88,13 @@ cmd_off() {
 
   local pid
   if ! pid=$(running_pid); then
+    # A live pid in the pidfile that does not hold the lock may be anyone's by
+    # now. Kill nothing and say so. The flag still keeps VoiceClip from starting.
+    local stale
+    stale=$(pidfile_pid)
+    if [ -n "$stale" ] && kill -0 "$stale" 2>/dev/null; then
+      echo "voiceclip: pid $stale from the pidfile is alive but does not hold the VoiceClip lock; killed nothing" >&2
+    fi
     echo closed
     return 0
   fi
@@ -78,15 +104,16 @@ cmd_off() {
   kill -TERM "$pid" 2>/dev/null || true
 
   local waited=0
-  while ps -p "$pid" >/dev/null 2>&1 && [ "$waited" -lt "$STOP_WAIT" ]; do
+  while [ "$(running_pid)" = "$pid" ] && [ "$waited" -lt "$STOP_WAIT" ]; do
     sleep 1
     waited=$((waited + 1))
   done
-  if ps -p "$pid" >/dev/null 2>&1; then
+  # Confirm it again before SIGKILL: still the lock holder, not a reused pid.
+  if [ "$(running_pid)" = "$pid" ]; then
     kill -9 "$pid" 2>/dev/null || true
     sleep 1
   fi
-  if ps -p "$pid" >/dev/null 2>&1; then
+  if [ "$(running_pid)" = "$pid" ]; then
     echo "voiceclip: pid $pid did not stop" >&2
     exit 1
   fi

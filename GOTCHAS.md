@@ -254,9 +254,41 @@
   exits 143, `KeepAlive` starts it again, and the new process exits 0 at the gate.
   `stderr.log` shows a launcher start and an "exit 0" right after an off. That is
   the gate working, not a crash loop
+- **Closed means down.** If a VoiceClip process is still alive while the flag
+  is there on two watchdog polls in a row (a Quit that never exited, a failed
+  `voiceclip off`), the watchdog ends it (SIGTERM, then SIGKILL) and does not
+  relaunch. Left running, a later wedge in it would have no recovery, and the
+  SwiftBar item would stay hidden because status says `running`. One poll is
+  not enough: it may land a second after a Quit that is still exiting
 - The flag counts only if it is newer than `kern.boottime`. The watchdog and the
   command apply the same rule, so a flag left from before a restart never keeps
   VoiceClip down. If the boot time cannot be read, the flag counts
+- **`kern.boottime` does not move across sleep, measured on 2 Dec 2026.** It read
+  `sec = 1795704880` (26 Nov 16:54:40), matching `who -b` and `last reboot`
+  (26 Nov 16:54). `pmset -g log` shows 164 sleeps, 8 full wakes and 157
+  DarkWakes since that boot, the last full wake on 1 Dec 16:58, and the seconds
+  never changed. Only `usec` moved, by 57 ms within one session (370264 to 427073):
+  macOS keeps boottime as "now minus uptime", so a clock correction shifts it.
+  NTP corrections are milliseconds. A manual clock change of hours would shift
+  it by hours, which is the one way the rule could misfire
+
+### "Is VoiceClip running?" is the pidfile LOCK HOLDER, not a pid plus a name (#1107)
+- The pidfile keeps the last pid after VoiceClip exits, and the argv is a bare
+  relative `main.py`. `ps -p <pid> | grep main.py` therefore passes for any other
+  `python main.py` that reuses the pid. Once `voiceclip off` and the watchdog's
+  closed check could kill, that became a way to kill the wrong process
+- **Solution: the pid in the pidfile must also hold the pidfile open
+  read-write.** VoiceClip opens it `O_RDWR` and holds the flock on that fd for
+  its whole life. `lsof -F pa` lists it with access `u`; `cat` and other readers
+  show `r` and are ignored. Both scripts check `kill -0` first, so lsof (about
+  0.1 s) runs only when the pid is alive
+- macOS `lsof` does not show flock locks (its lock column stays blank), so the
+  read-write fd is the mark. **Never probe the lock by taking it yourself**: a
+  probe that wins the flock for a moment makes a VoiceClip starting at that
+  instant exit 0 as a "duplicate", and launchd leaves it down
+- If identity cannot be confirmed (lsof missing, or the pid is alive but not
+  the holder), `voiceclip off` writes the flag, kills nothing and says so.
+  Identity is checked again just before any SIGKILL
 - SwiftBar 2.1.1: a plugin that prints nothing shows no item, and a title line
   with an action (`bash=`) and no dropdown runs that action on a left click
   instead of opening a menu. Add a dropdown line and the one-click reopen is gone

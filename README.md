@@ -81,7 +81,10 @@ restarts it by itself.
 
 ```bash
 ./install.sh --uninstall
+rm -f ~/.local/bin/voiceclip ~/.config/swiftbar-plugins/voiceclip-closed.10s.sh ~/.voice-clip/closed
 ```
+The second line removes the `voiceclip` command, its SwiftBar item and any
+"closed on purpose" flag that `scripts/install-control.sh` and Quit left behind.
 
 ## Key Design Decisions
 
