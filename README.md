@@ -66,16 +66,25 @@ Headless auto-start from this repo, with no Terminal window:
 ```bash
 ./scripts/install-launcher.sh   # launcher app + LaunchAgent
 ./scripts/install-watchdog.sh   # wedge watchdog
+./scripts/install-control.sh    # `voiceclip` command + SwiftBar "off" item
 ```
 Then switch on **VoiceClip Launcher** in System Settings > Privacy & Security >
 Accessibility, and allow the microphone when asked. Never point a LaunchAgent at
 `python main.py` directly: the hotkey tap goes dead (see `GOTCHAS.md`).
 
+Closing it: **Quit** in the VoiceClip menu, or `voiceclip off`, keeps it closed
+until `voiceclip on`, a click on the SwiftBar "off" item, or the next restart of
+the Mac. `voiceclip status` prints `running`, `closed` or `down`. A crash still
+restarts it by itself.
+
 ## Uninstall
 
 ```bash
 ./install.sh --uninstall
+rm -f ~/.local/bin/voiceclip ~/.config/swiftbar-plugins/voiceclip-closed.10s.sh ~/.voice-clip/closed
 ```
+The second line removes the `voiceclip` command, its SwiftBar item and any
+"closed on purpose" flag that `scripts/install-control.sh` and Quit left behind.
 
 ## Key Design Decisions
 

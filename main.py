@@ -7,6 +7,15 @@ Uses CGEventTap (passive/listen-only) for hotkey detection.
 Requires Accessibility (hotkey) and Microphone permissions.
 """
 
+# Closed on purpose (Jarvis #1107)? Then exit 0 here, before the heavy imports
+# below load AppKit and the speech model. This is the single gate: launchd, the
+# watchdog, a kickstart and the Mac guard all get the same answer, and the
+# launcher mirrors the 0, so launchd leaves VoiceClip down. Stdlib-only module.
+import closed_flag
+
+if __name__ == "__main__":
+    closed_flag.exit_if_closed()
+
 import atexit
 import contextlib
 import fcntl
@@ -144,6 +153,10 @@ class VoiceClipApp(rumps.App):
             name="VoiceClip",
             icon=None,
             title="\U0001f399",  # 🎙
+            # rumps forces its own Quit item's callback to quit_application, which
+            # exits without the closed flag, so the watchdog brought VoiceClip back
+            # within minutes (#1107). Our own Quit item replaces it (`_on_quit`).
+            quit_button=None,
         )
         _log("init: creating overlay")
         self.overlay = RecordingOverlay()
@@ -222,6 +235,7 @@ class VoiceClipApp(rumps.App):
             None,
             rumps.MenuItem("Retry Failed (0)", callback=self._retry_failed),
             None,
+            rumps.MenuItem("Quit", callback=self._on_quit),
         ]
         self._update_failed_count()
 
@@ -251,6 +265,21 @@ class VoiceClipApp(rumps.App):
         self._touch_heartbeat()
         self._heartbeat_timer = rumps.Timer(self._touch_heartbeat, HEARTBEAT_INTERVAL)
         self._heartbeat_timer.start()
+
+    def _on_quit(self, _sender=None):
+        """Quit from the menu: write the closed flag, then quit (#1107).
+
+        The flag tells the watchdog and the start-up gate that this exit was on
+        purpose, so VoiceClip stays closed until `voiceclip on`, the menu-bar item,
+        or the next restart of the Mac. If the flag cannot be written, quit anyway:
+        that is no worse than before, when every quit came back."""
+        try:
+            closed_flag.write_flag("Quit from the VoiceClip menu")
+            _log("quit: closed on purpose from the menu, flag written")
+        except Exception as e:
+            log.error(f"quit: could not write the closed flag: {e}")
+            _log(f"quit: could not write the closed flag: {e}")
+        rumps.quit_application()
 
     def _touch_heartbeat(self, _timer=None):
         """Stamp the heartbeat file — proof the main run loop is still turning."""

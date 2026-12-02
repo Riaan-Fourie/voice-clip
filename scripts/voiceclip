@@ -1,0 +1,143 @@
+#!/bin/bash
+# voiceclip: open, close or report VoiceClip (Jarvis #1107).
+#
+#   voiceclip off      close it on purpose: write ~/.voice-clip/closed, stop the job
+#   voiceclip on       open it again: remove the flag, kickstart the launchd job
+#   voiceclip status   print one word: running, closed or down
+#
+# Installed to ~/.local/bin/voiceclip by scripts/install-control.sh. Riaan uses it,
+# the SwiftBar item uses it, and other jobs (the Mac guard) can use it.
+#
+# The flag is the whole mechanism. VoiceClip refuses to start while it is there
+# (closed_flag.py, called first thing in main.py), and the watchdog leaves it
+# alone. So `off` only has to write the flag and stop the process once: if
+# launchd's KeepAlive restarts it, the new process exits 0 at once and stays down.
+# The flag does not survive a restart of the Mac.
+
+set -uo pipefail
+
+LABEL="com.riaanfourie.voiceclip"
+STATE="$HOME/.voice-clip"
+FLAG="$STATE/closed"
+PIDFILE="$STATE/voiceclip.pid"
+DOMAIN="gui/$(id -u)"
+# Seconds to wait for a polite stop before SIGKILL. A wedged run loop ignores
+# SIGTERM (GOTCHAS.md, #333). Kept under the 10s the acceptance criterion allows.
+STOP_WAIT="${VOICECLIP_STOP_WAIT:-8}"
+
+# SwiftBar and launchd give a short PATH. lsof and sysctl live in /usr/sbin.
+# Appended, so a test's stubs earlier in PATH still win.
+export PATH="$PATH:/usr/bin:/bin:/usr/sbin:/sbin"
+
+usage() {
+  echo "usage: voiceclip on|off|status" >&2
+  exit 2
+}
+
+# Pids that have the pidfile open read-write. VoiceClip opens it O_RDWR and holds
+# the flock on that fd for its whole life (main.py, _check_single_instance). A
+# reader such as `cat` opens it read-only and is not listed. lsof cannot show the
+# flock itself on macOS, so the read-write fd is the mark of the lock holder.
+lock_fd_pids() {
+  lsof -w -F pa -- "$PIDFILE" 2>/dev/null | awk '/^p/ { p = substr($0, 2) } /^au/ { print p }'
+}
+
+# The pid VoiceClip wrote into the pidfile, or nothing.
+pidfile_pid() {
+  [ -f "$PIDFILE" ] && tr -dc '0-9' < "$PIDFILE" 2>/dev/null
+}
+
+# Echo the live VoiceClip pid, or return 1 if it isn't running. Same test as
+# watchdog.sh: the pid in the pidfile must also hold the pidfile open
+# read-write, so a stale pid now used by another process never counts. The
+# argv is a bare relative `main.py`, so a name match proves nothing.
+running_pid() {
+  local pid
+  pid=$(pidfile_pid)
+  [ -n "$pid" ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1   # dead: no need to ask lsof
+  lock_fd_pids | grep -qx "$pid" || return 1
+  echo "$pid"
+}
+
+# The flag counts only if it was written since the last boot. If the boot time
+# cannot be read, it counts.
+closed_on_purpose() {
+  [ -f "$FLAG" ] || return 1
+  local boot
+  boot=$(sysctl -n kern.boottime 2>/dev/null | sed -nE 's/.*sec = ([0-9]+),.*/\1/p')
+  [ -n "$boot" ] || return 0
+  [ "$(stat -f %m "$FLAG")" -ge "$boot" ] 2>/dev/null
+}
+
+cmd_status() {
+  if running_pid >/dev/null; then
+    echo running
+  elif closed_on_purpose; then
+    echo closed
+  else
+    echo down
+  fi
+}
+
+cmd_off() {
+  mkdir -p "$STATE"
+  printf '%s closed on purpose: voiceclip off\n' "$(date '+%Y-%m-%d %H:%M:%S')" > "$FLAG.tmp" \
+    && mv -f "$FLAG.tmp" "$FLAG" \
+    || { echo "voiceclip: could not write $FLAG" >&2; exit 1; }
+
+  local pid
+  if ! pid=$(running_pid); then
+    # A live pid in the pidfile that does not hold the lock may be anyone's by
+    # now. Kill nothing and say so. The flag still keeps VoiceClip from starting.
+    local stale
+    stale=$(pidfile_pid)
+    if [ -n "$stale" ] && kill -0 "$stale" 2>/dev/null; then
+      echo "voiceclip: pid $stale from the pidfile is alive but does not hold the VoiceClip lock; killed nothing" >&2
+    fi
+    echo closed
+    return 0
+  fi
+  # Stop the job: launchd signals the launcher, which passes SIGTERM to python.
+  # Then signal python itself too, in case it was started outside launchd.
+  launchctl kill SIGTERM "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+  kill -TERM "$pid" 2>/dev/null || true
+
+  local waited=0
+  while [ "$(running_pid)" = "$pid" ] && [ "$waited" -lt "$STOP_WAIT" ]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  # Confirm it again before SIGKILL: still the lock holder, not a reused pid.
+  if [ "$(running_pid)" = "$pid" ]; then
+    kill -9 "$pid" 2>/dev/null || true
+    sleep 1
+  fi
+  if [ "$(running_pid)" = "$pid" ]; then
+    echo "voiceclip: pid $pid did not stop" >&2
+    exit 1
+  fi
+  echo closed
+}
+
+cmd_on() {
+  rm -f "$FLAG"
+  if running_pid >/dev/null; then
+    echo running
+    return 0
+  fi
+  # No -k: if launchd already has it running, leave it be.
+  if ! launchctl kickstart "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+    echo "voiceclip: launchctl kickstart failed. Is $LABEL loaded? Run scripts/install-launcher.sh" >&2
+    exit 1
+  fi
+  echo starting
+}
+
+[ $# -eq 1 ] || usage
+case "$1" in
+  on) cmd_on ;;
+  off) cmd_off ;;
+  status) cmd_status ;;
+  *) usage ;;
+esac
