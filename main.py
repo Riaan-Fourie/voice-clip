@@ -11,6 +11,9 @@ Requires Accessibility (hotkey) and Microphone permissions.
 # below load AppKit and the speech model. This is the single gate: launchd, the
 # watchdog, a kickstart and the Mac guard all get the same answer, and the
 # launcher mirrors the 0, so launchd leaves VoiceClip down. Stdlib-only module.
+# The one exception: opening VoiceClip Launcher by hand (Spotlight, Finder, the
+# Dock) reopens it. The gate removes the flag, kickstarts the launchd job and
+# exits 0, so the copy that runs is the job's (closed_flag.startup_gate).
 import closed_flag
 
 if __name__ == "__main__":
