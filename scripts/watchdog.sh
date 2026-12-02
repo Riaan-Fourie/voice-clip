@@ -19,6 +19,12 @@
 #                  CGEventTap) is wedged. In #333 a CoreAudio deadlock left VoiceClip
 #                  "running" and useless for 31 minutes; this watchdog checked only
 #                  (1), saw a healthy process, and never fired.
+#
+# Both checks are skipped while ~/.voice-clip/closed exists (#1107). That flag means
+# Riaan closed VoiceClip on purpose (Quit in its menu, or `voiceclip off`). Before
+# it, this job could not tell a deliberate quit from a crash, and it brought every
+# Quit back within minutes. A flag older than the last boot does not count: the
+# flag does not survive a restart, and VoiceClip removes it when it starts.
 
 set -uo pipefail
 
@@ -27,6 +33,10 @@ STATE="$HOME/.voice-clip"
 PIDFILE="$STATE/voiceclip.pid"
 HEARTBEAT="$STATE/heartbeat"
 STAMP="$STATE/watchdog.laststart"
+CLOSED_FLAG="$STATE/closed"
+# Holds the mtime of the flag this job last logged, so "closed on purpose" is
+# logged once per close, not on every 120s poll.
+CLOSED_SEEN="$STATE/watchdog.closed-seen"
 
 # A heartbeat older than this means the run loop is wedged, not just busy. The app
 # stamps it every 5s, so 90s is ~18 missed beats — far outside any legitimate pause
@@ -130,7 +140,28 @@ relaunch() {
     || log "RELAUNCH FAILED: launchctl kickstart rc=$? (is $AGENT_LABEL loaded? run scripts/install-launcher.sh)"
 }
 
+# True while VoiceClip is closed on purpose (#1107): the flag exists and was
+# written since the last boot. If the boot time cannot be read, the flag counts.
+closed_on_purpose() {
+  [ -f "$CLOSED_FLAG" ] || return 1
+  local boot
+  boot=$(sysctl -n kern.boottime 2>/dev/null | sed -nE 's/.*sec = ([0-9]+),.*/\1/p')
+  [ -n "$boot" ] || return 0
+  [ "$(stat -f %m "$CLOSED_FLAG")" -ge "$boot" ] 2>/dev/null
+}
+
 reap_dead_windows
+
+# --- 0. CLOSED ON PURPOSE ----------------------------------------------------
+if closed_on_purpose; then
+  flag_mtime=$(stat -f %m "$CLOSED_FLAG" 2>/dev/null)
+  if [ "$(cat "$CLOSED_SEEN" 2>/dev/null)" != "$flag_mtime" ]; then
+    log "voiceclip closed on purpose ($CLOSED_FLAG), not relaunching until it is opened again"
+    echo "$flag_mtime" > "$CLOSED_SEEN"
+  fi
+  exit 0
+fi
+rm -f "$CLOSED_SEEN"
 
 # --- 1. EXISTENCE ------------------------------------------------------------
 if ! pid=$(running_pid); then

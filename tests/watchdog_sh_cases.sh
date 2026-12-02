@@ -28,10 +28,14 @@ EOF
 chmod +x "$SANDBOX/bin/osascript"
 
 # Stub sysctl: report the last wake as $FAKE_WAKETIME (default: never slept), so a
-# case never depends on when the machine running the tests last woke (#630).
+# case never depends on when the machine running the tests last woke (#630). The
+# last boot is $FAKE_BOOTTIME (default: the epoch, so any closed flag is newer).
 cat > "$SANDBOX/bin/sysctl" <<'EOF'
 #!/bin/bash
-echo "{ sec = ${FAKE_WAKETIME:-0}, usec = 0 } Thu Jan  1 00:00:00 1970"
+case "$*" in
+  *kern.boottime*) echo "{ sec = ${FAKE_BOOTTIME:-0}, usec = 0 } Thu Jan  1 00:00:00 1970" ;;
+  *) echo "{ sec = ${FAKE_WAKETIME:-0}, usec = 0 } Thu Jan  1 00:00:00 1970" ;;
+esac
 EOF
 chmod +x "$SANDBOX/bin/sysctl"
 export PATH="$SANDBOX/bin:$PATH"
@@ -43,7 +47,8 @@ check() { # check <label> <expected> <actual>
   else echo "  FAIL — $1 (expected '$2', got '$3')"; fail=$((fail+1)); fi
 }
 relaunches() { [ -f "$STATE/relaunch.calls" ] && wc -l < "$STATE/relaunch.calls" | tr -d ' ' || echo 0; }
-reset_state() { rm -f "$STATE"/{relaunch.calls,watchdog.laststart,heartbeat,voiceclip.pid,watchdog.log}; }
+reset_state() { rm -f "$STATE"/{relaunch.calls,watchdog.laststart,heartbeat,voiceclip.pid,watchdog.log,closed,watchdog.closed-seen}; }
+closed_logs() { local n; n=$(grep -c "closed on purpose" "$STATE/watchdog.log" 2>/dev/null); echo "${n:-0}"; }
 
 # A process whose command line looks like the real app, so running_pid() matches.
 # stdout/stderr MUST be redirected: a background child inheriting the command
@@ -126,6 +131,55 @@ reset_state
 FAKE_KICKSTART_RC=113 bash "$WD" >/dev/null 2>&1
 check "relaunch attempted" 1 "$(relaunches)"
 check "failure logged" "yes" "$(grep -q 'RELAUNCH FAILED: launchctl kickstart rc=113' "$STATE/watchdog.log" && echo yes || echo no)"
+
+echo "== 10. closed on purpose, not running -> no relaunch, logged once (#1107) =="
+reset_state
+echo "closed on purpose: Quit from the VoiceClip menu" > "$STATE/closed"
+bash "$WD" >/dev/null 2>&1
+check "no relaunch" 0 "$(relaunches)"
+check "logged closed on purpose" 1 "$(closed_logs)"
+
+echo "== 11. still closed on the next polls -> still no relaunch, no new log line (#1107) =="
+bash "$WD" >/dev/null 2>&1
+bash "$WD" >/dev/null 2>&1
+check "no relaunch" 0 "$(relaunches)"
+check "logged once per close, not per poll" 1 "$(closed_logs)"
+
+echo "== 12. closed, then opened, then closed again -> logged again for the new close (#1107) =="
+rm -f "$STATE/closed"
+pid=$(fake_app); echo "$pid" > "$STATE/voiceclip.pid"
+echo "$(date +%s) $pid" > "$STATE/heartbeat"
+bash "$WD" >/dev/null 2>&1                     # open and healthy: marker cleared
+check "marker cleared once opened" "gone" "$([ -f "$STATE/watchdog.closed-seen" ] && echo there || echo gone)"
+kill "$pid" 2>/dev/null
+echo "closed on purpose: voiceclip off" > "$STATE/closed"
+bash "$WD" >/dev/null 2>&1
+check "no relaunch" 0 "$(relaunches)"
+check "second close logged" 2 "$(closed_logs)"
+
+echo "== 13. closed while the process still looks wedged -> no kill, no relaunch (#1107) =="
+reset_state
+pid=$(fake_app); echo "$pid" > "$STATE/voiceclip.pid"
+echo "$(( $(date +%s) - 600 )) $pid" > "$STATE/heartbeat"
+echo "closed on purpose: voiceclip off" > "$STATE/closed"
+bash "$WD" >/dev/null 2>&1
+check "no relaunch" 0 "$(relaunches)"
+check "process not killed" "alive" "$(ps -p "$pid" >/dev/null 2>&1 && echo alive || echo dead)"
+kill "$pid" 2>/dev/null
+
+echo "== 14. closed flag from before the last boot -> ignored, relaunch (#1107) =="
+reset_state
+echo "closed on purpose: Quit from the VoiceClip menu" > "$STATE/closed"
+FAKE_BOOTTIME=$(( $(date +%s) + 100 )) bash "$WD" >/dev/null 2>&1   # booted after the flag
+check "relaunched" 1 "$(relaunches)"
+check "not logged as closed" 0 "$(closed_logs)"
+
+echo "== 15. not closed, process killed (kill -9) -> relaunch as before (#1107) =="
+reset_state
+pid=$(fake_app); echo "$pid" > "$STATE/voiceclip.pid"
+kill -9 "$pid" 2>/dev/null; sleep 0.2
+bash "$WD" >/dev/null 2>&1
+check "relaunched" 1 "$(relaunches)"
 
 echo
 echo "passed=$pass failed=$fail"

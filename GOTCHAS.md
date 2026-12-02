@@ -235,6 +235,32 @@
   from the later of the last stamp and `kern.waketime`, which DarkWakes update
   too, so only time awake counts
 
+### A deliberate quit looks exactly like a crash to the watchdog (#1107)
+- The watchdog relaunched whenever no `main.py` ran, so every Quit came back
+  within minutes. Exit codes cannot help it: it only sees that nothing runs
+- **Solution: the flag `~/.voice-clip/closed` means "closed on purpose".** Quit
+  and `voiceclip off` write it. `voiceclip on`, the SwiftBar item and a restart of
+  the Mac clear it
+- **The gate lives in VoiceClip, not in each starter.** `main.py` calls
+  `closed_flag.exit_if_closed()` before any heavy import and before the
+  single-instance lock, and exits **0**. The launcher mirrors the 0, so launchd's
+  `KeepAlive` leaves it down. A non-zero exit here would make launchd restart it
+  in a loop. Keep `closed_flag.py` and `utils.py` stdlib-only, or the gate starts
+  paying for AppKit and the speech model on every refused start
+- **rumps' own Quit item cannot be hooked.** `App.run()` forces its callback to
+  `quit_application`, overwriting yours. Pass `quit_button=None` and add a plain
+  `MenuItem("Quit")` that writes the flag, then calls `rumps.quit_application()`
+- `voiceclip off` causes one harmless respawn. SIGTERM kills python, the launcher
+  exits 143, `KeepAlive` starts it again, and the new process exits 0 at the gate.
+  `stderr.log` shows a launcher start and an "exit 0" right after an off. That is
+  the gate working, not a crash loop
+- The flag counts only if it is newer than `kern.boottime`. The watchdog and the
+  command apply the same rule, so a flag left from before a restart never keeps
+  VoiceClip down. If the boot time cannot be read, the flag counts
+- SwiftBar 2.1.1: a plugin that prints nothing shows no item, and a title line
+  with an action (`bash=`) and no dropdown runs that action on a left click
+  instead of opening a menu. Add a dropdown line and the one-click reopen is gone
+
 ## Packaging
 
 ### Python.app trampoline problem
