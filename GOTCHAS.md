@@ -292,6 +292,35 @@
 - SwiftBar 2.1.1: a plugin that prints nothing shows no item, and a title line
   with an action (`bash=`) and no dropdown runs that action on a left click
   instead of opening a menu. Add a dropdown line and the one-click reopen is gone
+- **Do not rely on SwiftBar alone to reopen.** The witness on 2 Dec 2026 found
+  that macOS does not show SwiftBar's items in the menu bar on Riaan's Mac at
+  all (the older `needs-you` item is hidden too). `voiceclip on` worked, but
+  Riaan had nothing to click. Check that a menu-bar item is visible before a
+  design leans on it
+
+### Opening VoiceClip by hand while it is closed reopens it (#1107, round 2)
+- The gate tells a start by hand from a start by the launchd job by
+  `XPC_SERVICE_NAME`. launchd sets it to the job label, and the launcher passes
+  its environment to python unchanged (`posix_spawn` with `environ`)
+- **Measured on 2 Dec 2026, read-only:** the live VoiceClip python and its
+  launcher both had `XPC_SERVICE_NAME=com.riaanfourie.voiceclip`. A throwaway
+  `.app` opened with `open -a` (the LaunchServices path that Spotlight, Finder
+  and the Dock use) had `XPC_SERVICE_NAME=0`. A shell inside VS Code has
+  `application.com.microsoft.VSCode.<n>.<n>`
+- A start by hand with the flag there removes the flag, runs
+  `launchctl kickstart gui/<uid>/com.riaanfourie.voiceclip`, and exits 0. The
+  copy that runs is the job's, so KeepAlive and the watchdog still cover it.
+  Running the hand-started copy instead would leave VoiceClip outside launchd
+- **Fail closed.** A missing or empty `XPC_SERVICE_NAME` proves nothing, so it
+  counts as a launchd start and VoiceClip stays closed. The cost is one more
+  step for Riaan (`voiceclip on`); the other way round, a closed VoiceClip could
+  come back in a meeting
+- `os.execv` (the wedge re-exec) keeps the environment, so a re-exec'd job
+  process still carries the label
+- The tests set `XPC_SERVICE_NAME` to the label and stub `launchctl` for the
+  whole run (`tests/conftest.py`). Without that a test inherits the terminal's
+  value, the gate reads it as a start by hand, and a test could kickstart the
+  live job
 
 ## Packaging
 

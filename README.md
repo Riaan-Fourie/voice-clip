@@ -73,9 +73,18 @@ Accessibility, and allow the microphone when asked. Never point a LaunchAgent at
 `python main.py` directly: the hotkey tap goes dead (see `GOTCHAS.md`).
 
 Closing it: **Quit** in the VoiceClip menu, or `voiceclip off`, keeps it closed
-until `voiceclip on`, a click on the SwiftBar "off" item, or the next restart of
-the Mac. `voiceclip status` prints `running`, `closed` or `down`. A crash still
-restarts it by itself.
+until you reopen it or the Mac restarts. `voiceclip status` prints `running`,
+`closed` or `down`. A crash still restarts it by itself.
+
+Reopening it, any one of:
+- Open **VoiceClip Launcher** by hand, from Spotlight, Finder or the Dock. It
+  removes the flag, hands the start to the launchd job and quits; VoiceClip's
+  icon is back within a few seconds.
+- Run `voiceclip on`.
+- Click the SwiftBar "off" item, if macOS shows SwiftBar items in your menu bar.
+
+A start by launchd or the watchdog while closed still exits at once and stays
+closed.
 
 ## Uninstall
 
