@@ -170,8 +170,16 @@ class TestWatchdogRecovery:
         t = threading.Thread(target=main.VoiceClipApp._transcribe_watchdog,
                              args=(app,), daemon=True)
         t.start()
-        time.sleep(0.2)
-        assert t.is_alive()
+        try:
+            time.sleep(0.2)
+            assert t.is_alive()
+        finally:
+            # The call returns. Without this the daemon thread outlives the
+            # test, the "healthy" call ages past AUDIO_CALL_STUCK_TIMEOUT, and
+            # ~10 s later it logs a re-exec into whatever log a later test has
+            # patched in (test_utils failed on it now and then), then dies in
+            # pytest.fail as an unhandled-thread warning (Jarvis #1169).
+            app._audio_call_started_at = 0.0
 
     def test_audio_wedge_beats_transcription_wedge(self, monkeypatch):
         """Both wedged at once must resolve as the AUDIO wedge: it is the one that
