@@ -45,6 +45,7 @@ from recorder import (
 from room_check import voice_to_noise_db, next_choice
 from transcriber import SALVAGE_MARK, Transcriber
 from overlay import RecordingOverlay
+import mascots
 from hotkey import HotkeyListener
 from transition import (
     TransitionManager,
@@ -162,7 +163,10 @@ class VoiceClipApp(rumps.App):
             quit_button=None,
         )
         _log("init: creating overlay")
-        self.overlay = RecordingOverlay()
+        # Pikachu or, once evolved, Raichu (#1169). A settings read that fails
+        # is just defaults, so this never stops the app from starting.
+        mascot_progress = mascots.current()
+        self.overlay = RecordingOverlay(mascot=mascot_progress.stage)
         _log("init: creating recorder")
         settings = load_settings()
         mic_pref = settings.get("mic_preference", DEFAULT_MIC_PREFERENCE)
@@ -230,11 +234,25 @@ class VoiceClipApp(rumps.App):
             item.state = 1 if mode == transition_mode else 0
             self._transition_items[mode] = item
             transition_menu.add(item)
+        # Mascot submenu (#1169): a greyed progress line, then the one action
+        # that applies — evolve now (Pikachu) or go back (Raichu).
+        self._mascot_progress_item = rumps.MenuItem(
+            mascots.progress_label(mascot_progress), callback=None)
+        self._thunder_stone_item = rumps.MenuItem(
+            mascots.THUNDER_STONE_LABEL, callback=self._on_thunder_stone)
+        self._back_to_pikachu_item = rumps.MenuItem(
+            mascots.BACK_LABEL, callback=self._on_back_to_pikachu)
+        mascot_menu = rumps.MenuItem("Mascot")
+        mascot_menu.add(self._mascot_progress_item)
+        mascot_menu.add(self._thunder_stone_item)
+        mascot_menu.add(self._back_to_pikachu_item)
+        self._refresh_mascot_menu(mascot_progress)
         self.menu = [
             rumps.MenuItem("Status: Ready", callback=None),
             None,  # separator
             mic_menu,
             transition_menu,
+            mascot_menu,
             None,
             rumps.MenuItem("Retry Failed (0)", callback=self._retry_failed),
             None,
@@ -584,11 +602,71 @@ class VoiceClipApp(rumps.App):
             self._notify("Copied to Clipboard", text[:100])
             threading.Timer(3.0, self._reset_status).start()
             if any(c.isalnum() for c in text):
+                self._count_dictation()
                 self._room_check()
         else:
             self._set_status("No speech detected")
             self.title = "\U0001f399"  # 🎙
         self.recorder.take_probe_audio()  # a clip never outlives its dictation
+
+    # --- mascot evolution (#1169) -------------------------------------------
+
+    def _count_dictation(self):
+        """Count a dictation toward Pikachu's evolution, and evolve on the one
+        that reaches the threshold. Runs after the paste, on the transcribe
+        thread. Never raises: the dictation is already pasted."""
+        try:
+            progress, evolved = mascots.apply(mascots.count_dictation)
+        except Exception as e:
+            log.error(f"Mascot count failed: {e}", exc_info=True)
+            _log(f"Mascot count failed: {e}")
+            return
+        self._on_main(self._refresh_mascot_menu, progress)
+        if evolved:
+            log.info(f"Pikachu evolves into Raichu at dictation {progress.count}")
+            _log(f"mascot: Pikachu evolves into Raichu at dictation {progress.count}")
+            self.overlay.play_evolution(mascots.PIKACHU, mascots.RAICHU)
+
+    def _on_thunder_stone(self, _sender=None):
+        """Menu: Use a Thunder Stone — evolve now, whatever the count."""
+        try:
+            progress, changed = mascots.apply(mascots.use_thunder_stone)
+        except Exception as e:  # an exception must never escape into the run loop
+            log.error(f"Thunder Stone failed: {e}", exc_info=True)
+            return
+        self._refresh_mascot_menu(progress)
+        if changed:
+            log.info("Thunder Stone used: Pikachu evolves into Raichu")
+            _log("mascot: Thunder Stone used, Pikachu evolves into Raichu")
+            self.overlay.play_evolution(mascots.PIKACHU, mascots.RAICHU)
+
+    def _on_back_to_pikachu(self, _sender=None):
+        """Menu: Back to Pikachu — undo the evolution; the next is 1,000 away."""
+        try:
+            progress, changed = mascots.apply(mascots.back_to_pikachu)
+        except Exception as e:  # an exception must never escape into the run loop
+            log.error(f"Back to Pikachu failed: {e}", exc_info=True)
+            return
+        self._refresh_mascot_menu(progress)
+        if changed:
+            log.info("Back to Pikachu")
+            _log("mascot: back to Pikachu")
+            self.overlay.set_mascot(mascots.PIKACHU)
+
+    def _refresh_mascot_menu(self, progress):
+        """Show the progress line and the one action that applies. Main thread."""
+        state = mascots.menu_state(progress)
+        self._mascot_progress_item.title = state.progress
+        self._thunder_stone_item.hidden = not state.thunder_stone_shown
+        self._back_to_pikachu_item.hidden = not state.back_shown
+
+    @staticmethod
+    def _on_main(fn, *args):
+        """Run fn on the main thread: menus are AppKit, AppKit is main-thread only."""
+        if threading.current_thread() is threading.main_thread():
+            fn(*args)
+        else:
+            AppHelper.callAfter(fn, *args)
 
     def _room_check(self):
         """Auto mic (#767): score the room on the MacBook mic and pick the mic
