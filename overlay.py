@@ -319,12 +319,6 @@ class MascotView(NSView):
     def evolving(self):
         return self._evo is not None
 
-    @objc.python_method
-    def reset_recording(self):
-        self._level = 0.0
-        self._smooth = 0.0
-        self._elapsed = 0.0       # restart the fill ramp each recording
-
     def advance_(self, timer):
         """NSTimer callback (v@:@) — advance the mascot frame + repaint."""
         self.step(1.0 / 30.0)
