@@ -16,6 +16,13 @@ Headless by design — no real windows, so this runs anywhere.
 import overlay
 
 
+class _FreshView:
+    """The view a rebuild makes; the overlay restarts the recording on it."""
+
+    def start_recording(self, *args):
+        self.started = args
+
+
 def _overlay(visible=True, onscreen=False, rebuilt=False):
     """A RecordingOverlay with every AppKit touchpoint stubbed out."""
     o = overlay.RecordingOverlay()
@@ -29,7 +36,7 @@ def _overlay(visible=True, onscreen=False, rebuilt=False):
     o._present = lambda: o.calls.append("present")
     # the rebuild path resets the view's animation state
     o._rebuild_window = lambda: (o.calls.append("rebuild"),
-                                 setattr(o, "_view", type("V", (), {})()))[0]
+                                 setattr(o, "_view", _FreshView()))[0]
     return o
 
 
@@ -89,11 +96,25 @@ class TestOnscreenProbe:
 
 class TestMascotCache:
     def test_frames_are_cached_so_rebuild_costs_no_disk_io(self):
-        overlay._MASCOT_CACHE = None
+        overlay._MASCOT_CACHE.clear()
         first = overlay._load_mascot()
-        if first is None:
-            return  # assets unavailable in this environment; nothing to assert
+        assert first is not None, "assets/pikachu is part of the repo"
         assert overlay._load_mascot() is first
+
+    def test_each_mascot_is_cached_separately(self):
+        overlay._MASCOT_CACHE.clear()
+        pika = overlay._load_mascot("pikachu")
+        rai = overlay._load_mascot("raichu")
+        assert pika is not rai
+        assert overlay._load_mascot("raichu") is rai
+
+    def test_forget_drops_the_mascot_no_longer_shown(self):
+        """After evolving, Pikachu's decoded frames must not stay in memory."""
+        overlay._MASCOT_CACHE.clear()
+        overlay._load_mascot("pikachu")
+        overlay._load_mascot("raichu")
+        overlay._forget_mascots({"raichu"})
+        assert set(overlay._MASCOT_CACHE) == {"raichu"}
 
 
 class TestProbeDelay:

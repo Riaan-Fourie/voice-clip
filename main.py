@@ -45,6 +45,7 @@ from recorder import (
 from room_check import voice_to_noise_db, next_choice
 from transcriber import SALVAGE_MARK, Transcriber
 from overlay import RecordingOverlay
+import mascots
 from hotkey import HotkeyListener
 from transition import (
     TransitionManager,
@@ -162,7 +163,12 @@ class VoiceClipApp(rumps.App):
             quit_button=None,
         )
         _log("init: creating overlay")
-        self.overlay = RecordingOverlay()
+        # What every recording starts as (#1169): Pikachu, which evolves into
+        # Raichu 10 s into a recording, or Raichu after the Thunder Stone. A
+        # settings read that fails is just defaults, so this never stops the
+        # app from starting.
+        mascot_stage = mascots.current()
+        self.overlay = RecordingOverlay(start_as=mascot_stage)
         _log("init: creating recorder")
         settings = load_settings()
         mic_pref = settings.get("mic_preference", DEFAULT_MIC_PREFERENCE)
@@ -230,11 +236,21 @@ class VoiceClipApp(rumps.App):
             item.state = 1 if mode == transition_mode else 0
             self._transition_items[mode] = item
             transition_menu.add(item)
+        # Mascot submenu (#1169): Evolve (enabled while recordings start as
+        # Pikachu) and Devolve (enabled while they start as Raichu). One click
+        # each, no confirmation; the other item is greyed out.
+        self._evolve_item = rumps.MenuItem(mascots.EVOLVE_LABEL, callback=self._on_evolve)
+        self._devolve_item = rumps.MenuItem(mascots.DEVOLVE_LABEL, callback=self._on_devolve)
+        mascot_menu = rumps.MenuItem("Mascot")
+        mascot_menu.add(self._evolve_item)
+        mascot_menu.add(self._devolve_item)
+        self._refresh_mascot_menu(mascot_stage)
         self.menu = [
             rumps.MenuItem("Status: Ready", callback=None),
             None,  # separator
             mic_menu,
             transition_menu,
+            mascot_menu,
             None,
             rumps.MenuItem("Retry Failed (0)", callback=self._retry_failed),
             None,
@@ -589,6 +605,43 @@ class VoiceClipApp(rumps.App):
             self._set_status("No speech detected")
             self.title = "\U0001f399"  # 🎙
         self.recorder.take_probe_audio()  # a clip never outlives its dictation
+
+    # --- mascot evolution (#1169) -------------------------------------------
+
+    def _on_evolve(self, _sender=None):
+        """Menu: Evolve to Raichu (Thunder Stone). Every recording starts as
+        Raichu from now on, and the evolution plays at once."""
+        try:
+            stage, changed = mascots.apply(mascots.evolve_now)
+        except Exception as e:  # an exception must never escape into the run loop
+            log.error(f"Evolve failed: {e}", exc_info=True)
+            return
+        self._refresh_mascot_menu(stage)
+        if changed:
+            log.info("Evolve to Raichu (Thunder Stone): recordings start as Raichu")
+            _log("mascot: Thunder Stone, recordings start as Raichu")
+            self.overlay.play_evolution(mascots.PIKACHU, mascots.RAICHU)
+
+    def _on_devolve(self, _sender=None):
+        """Menu: Devolve to Pikachu. Back to the default: every recording
+        starts as Pikachu and evolves 10 s in. No animation."""
+        try:
+            stage, changed = mascots.apply(mascots.devolve)
+        except Exception as e:  # an exception must never escape into the run loop
+            log.error(f"Devolve failed: {e}", exc_info=True)
+            return
+        self._refresh_mascot_menu(stage)
+        if changed:
+            log.info("Devolve to Pikachu: recordings start as Pikachu, evolving at 10 s")
+            _log("mascot: devolved, recordings start as Pikachu")
+            self.overlay.set_start_mascot(mascots.PIKACHU)
+
+    def _refresh_mascot_menu(self, stage):
+        """Enable the one action that applies; a rumps item with no callback is
+        greyed out. Main thread."""
+        state = mascots.menu_state(stage)
+        self._evolve_item.set_callback(self._on_evolve if state.evolve_enabled else None)
+        self._devolve_item.set_callback(self._on_devolve if state.devolve_enabled else None)
 
     def _room_check(self):
         """Auto mic (#767): score the room on the MacBook mic and pick the mic

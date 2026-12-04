@@ -193,6 +193,52 @@
 - **The scariest part was the log.** `_show_on_main` → record → transcribe stayed perfectly
   paired the whole six days. Any silent-render failure must log explicitly, or it is invisible.
 
+### Mascot assets: where they come from and how the cheeks are found (#273, #1169)
+- **Pikachu is GIPHY `FCffpN404oRZpFbSzl`** ("3D Yes Sticker by Pokémon"). That 3D
+  set covers the starters and Pikachu only. **GIPHY has no 3D Raichu** (searched by
+  title, tag and Pokédex number on 4 Dec 2026). The official "Gen 1 Sticker by
+  Pokémon" set is 2D art with a white outline; Raichu `Kumur5n4lxLkTaQ1Ep` comes from
+  it, as did the #274 roster picks. The only 3D moving Raichus found elsewhere are
+  game sprites about 100 px tall, too small for a 118 pt mascot at 2x
+- **Decoded frames are held in memory once drawn:** width x height x 4 bytes each.
+  Pikachu (480 px, 20 frames) holds about 18 MB. Raichu's sticker at 480 px with 75
+  frames would hold 69 MB, so it ships at 240 px (the mascot's 2x size) with every
+  other frame, about 9 MB. `_forget_mascots()` drops the form no longer on screen
+- **Cheek anchors are baked, never found at runtime** (`scripts/bake_mascot.py`).
+  Colour alone is not enough on either mascot:
+  - Pikachu's mouth is red like its cheeks, and the far cheek is in shadow, often
+    *smaller* than the mouth. "Two largest red blobs" picks the mouth. The mouth
+    always sits between the cheeks, so the far cheek is the red blob furthest from
+    the near (largest) one
+  - Raichu's cheeks are yellow, and so are its ears and its tail bolt. The red mouth
+    is the reference: the cheeks are the compact yellow blobs within a fifth of the
+    frame of it, one per side. The turned-away cheek is a crescent, so allow an
+    aspect ratio up to 3
+- Always check a bake with `--crosshair` and look at every frame. Run
+  `--check` on Pikachu to confirm the script still reproduces the committed anchors
+
+### Drawing the evolution (#1169)
+- **Python helpers on the NSView subclass need `@objc.python_method`.** Without it
+  PyObjC turns `begin_evolution(self, a, b)` into a selector, and a mismatch between
+  underscores and arguments fails only when called
+- **The white silhouette:** draw the frame inside `CGContextBeginTransparencyLayer`,
+  then fill white with `NSCompositingOperationSourceAtop`, which paints only where
+  the frame is opaque. A shadow set before the layer (`CGContextSetShadowWithColor`,
+  offset 0) becomes a glow that follows the outline
+- **The 10 s evolution runs on the view's own clock, never a timer.**
+  `MascotView.step()` (the overlay's 30 fps `NSTimer` tick) adds to `_elapsed`
+  and starts the evolution when it reaches `EVOLVE_AFTER_SECONDS`, then hands
+  over to Raichu when the animation ends. `show()` calls `start_recording()`,
+  which clears any evolution left by a recording that ended mid-animation and
+  resets the clock, so nothing can carry over to the next recording
+- **The Thunder Stone's show must never hide a recording.** Outside a recording
+  it ends on an `AppHelper.callLater` timer, and a recording can start before
+  that fires. Every start or cut bumps `_evo_token`; the end timer carries its
+  token and does nothing if it is stale
+- The bolts point away from the middle of the mascot's square (Pikachu, #273). On
+  Raichu, whose cheeks sit high in the frame, that sends every bolt up, so its
+  `anchors.json` sets `"fan": "sideways"`
+
 ## LaunchAgent
 
 ### launchd must start the launcher app, NEVER python itself (#407)
