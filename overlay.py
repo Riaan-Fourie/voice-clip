@@ -15,10 +15,17 @@ image analysis at runtime. Falls back to a simple pulsing dot if a mascot's
 assets are missing, so a bad asset never leaves recording with no visible
 indicator.
 
-play_evolution() shows the overlay for EVOLUTION_SECONDS while not recording:
-a white glowing silhouette flickers between the two forms, a burst of light,
-then the new form. A recording that starts meanwhile cuts straight to the
-normal recording overlay with the new mascot.
+Every recording starts as its start mascot, Pikachu by default, and Pikachu
+evolves into Raichu EVOLVE_AFTER_SECONDS (10 s) into the recording, on the
+view's own per-recording clock: a white glowing silhouette flickers between the
+two forms, a burst of light, then Raichu with its stronger halo for the rest of
+that recording. The next recording starts as Pikachu again. The lightning keeps
+reacting to the voice all the way through.
+
+The Thunder Stone in the menu makes every recording start as Raichu, and plays
+the evolution at once: in place if a recording is on, otherwise on its own for
+EVOLUTION_SECONDS, after which the overlay hides. A recording that starts
+meanwhile cuts straight to the normal recording overlay.
 """
 
 import json
@@ -81,8 +88,15 @@ _ONSCREEN_CHECK_DELAY = 0.35
 _ASSET_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 DEFAULT_MASCOT = "pikachu"
 
-# How long the evolution plays before the overlay hides again (#1169).
+# How long the evolution animation plays (#1169).
 EVOLUTION_SECONDS = 3.0
+
+# Pikachu evolves this far into a recording ("after 10 seconds of talking",
+# Riaan, 4 Dec). Recording time, hold or hands-free alike, not voice activity.
+EVOLVE_AFTER_SECONDS = 10.0
+
+# What evolves into what.
+EVOLUTIONS = {"pikachu": "raichu"}
 
 Mascot = namedtuple("Mascot", "name frames delays anchors frame_size effect")
 
@@ -283,9 +297,12 @@ class MascotView(NSView):
         self._elapsed = 0.0        # seconds since this recording started (drives fill)
         self._player = _Player(None)   # no mascot until use_mascot()
         self._mascot = None
+        self._evolve_at = None     # seconds into this recording to evolve, or None
+        self._evolve_to = None     # ... into which mascot
         self._evo = None           # (from _Player, to _Player) while evolving
         self._evo_t = 0.0          # seconds into the evolution
         self._evo_seconds = EVOLUTION_SECONDS
+        self._evo_in_recording = False  # True: ends itself, no fade; False: the overlay hides it
         self._tick = 0
         self._rng = random.Random(1234)
         return self
@@ -301,23 +318,49 @@ class MascotView(NSView):
         self._player = _Player(self._mascot)
 
     @objc.python_method
-    def begin_evolution(self, from_name, to_name, seconds=EVOLUTION_SECONDS):
+    def start_recording(self, start_as, evolve_to=None, evolve_at=EVOLVE_AFTER_SECONDS):
+        """A fresh recording: the start mascot from its first frame, the clock at
+        zero, no evolution left over from a recording cut short mid-animation.
+        With evolve_to, it evolves `evolve_at` seconds in."""
+        self.end_evolution()
+        self.use_mascot(start_as)
+        self._level = 0.0
+        self._smooth = 0.0
+        self._elapsed = 0.0       # restart the fill ramp and the evolve clock
+        self._evolve_to = evolve_to
+        self._evolve_at = evolve_at if evolve_to else None
+        if evolve_to:
+            _load_mascot(evolve_to)   # decode-free warm-up: no load at the 10 s mark
+
+    @objc.python_method
+    def begin_evolution(self, from_name, to_name, seconds=EVOLUTION_SECONDS,
+                        in_recording=False):
         """Switch to the evolution animation. Needs both mascots; without either
-        there is nothing to animate, so it just shows the new one."""
+        there is nothing to animate, so it just shows the new one.
+
+        in_recording: it plays on the recording overlay, keeps the live
+        lightning, and hands over to the new form itself when it ends."""
         old, new = _load_mascot(from_name), _load_mascot(to_name)
         self.use_mascot(to_name)
+        self._evolve_at = None        # once per recording
         self._evo_t = 0.0
         self._evo_seconds = seconds
+        self._evo_in_recording = in_recording
         self._evo = (_Player(old), _Player(new)) if (old and new) else None
 
     @objc.python_method
     def end_evolution(self):
         self._evo = None
         self._evo_t = 0.0
+        self._evo_in_recording = False
 
     @objc.python_method
     def evolving(self):
         return self._evo is not None
+
+    @objc.python_method
+    def mascot_name(self):
+        return self._mascot.name if self._mascot is not None else None
 
     def advance_(self, timer):
         """NSTimer callback (v@:@) — advance the mascot frame + repaint."""
@@ -334,8 +377,18 @@ class MascotView(NSView):
             self._evo_t += interval
             for p in self._evo:
                 p.step(interval)
+            if self._evo_in_recording and self._evo_t >= self._evo_seconds:
+                # hand over to the new form, already looping, for the rest of
+                # the recording
+                self._player = self._evo[1]
+                self.end_evolution()
         else:
             self._player.step(interval)
+        if (self._evolve_at is not None and self._evo is None
+                and self._elapsed >= self._evolve_at and self._mascot is not None):
+            _log(f"evolution: {self._mascot.name} -> {self._evolve_to} "
+                 f"at {self._elapsed:.1f} s of recording")
+            self.begin_evolution(self._mascot.name, self._evolve_to, in_recording=True)
 
     # --- drawing ---------------------------------------------------------
     def drawRect_(self, rect):
@@ -464,12 +517,15 @@ class MascotView(NSView):
         old, new = self._evo
         player = old if st.form == "from" else new
 
-        # fade in over the first moment and out over the last, so the overlay
-        # neither pops on nor vanishes mid-glow when the window is ordered out
-        u = self._evo_t / self._evo_seconds
-        fade = min(_smooth(u / 0.05), 1.0 - _smooth((u - 0.92) / 0.08))
-        Quartz.CGContextSetAlpha(NSGraphicsContext.currentContext().CGContext(),
-                                 max(0.0, fade))
+        if not self._evo_in_recording:
+            # On its own (the Thunder Stone, not recording): fade in over the
+            # first moment and out over the last, so the overlay neither pops on
+            # nor vanishes mid-glow when the window is ordered out. In a
+            # recording the overlay is already up and stays up.
+            u = self._evo_t / self._evo_seconds
+            fade = min(_smooth(u / 0.05), 1.0 - _smooth((u - 0.92) / 0.08))
+            Quartz.CGContextSetAlpha(NSGraphicsContext.currentContext().CGContext(),
+                                     max(0.0, fade))
 
         # a soft light behind the form, bounded to the body (#276)
         if st.glow > 0:
@@ -480,10 +536,21 @@ class MascotView(NSView):
         if st.burst > 0:
             self._draw_burst(cx, cy, m, st.burst)
 
-        # the new form's stronger lightning cracks out as its colour returns
-        if st.reveal > 0:
+        # Lightning behind the form. In a recording it keeps reacting to the
+        # voice throughout, from whichever form is showing; as the new form's
+        # colour returns its stronger lightning cracks out, loud or not.
+        flourish = 0.1 + 0.6 * (1.0 - st.reveal) if st.reveal > 0 else 0.0
+        if self._evo_in_recording:
+            reach = max(0.0, min(1.0, self._elapsed / FILL_SECONDS))
+            # damped while the silhouette glows and bursts, so the evolution
+            # reads through the storm; full again as the new colour returns
+            hush = 1.0 - 0.45 * st.glow - 0.35 * math.sin(math.pi * st.burst)
+            level = max(max(0.0, min(1.0, self._smooth)) * hush, flourish)
             self._draw_lightning(self._anchor_points(player, mrect), cx, cy, m,
-                                 0.3, 0.1 + 0.6 * (1.0 - st.reveal), player.mascot.effect)
+                                 reach, level, player.mascot.effect)
+        elif st.reveal > 0:
+            self._draw_lightning(self._anchor_points(player, mrect), cx, cy, m,
+                                 0.3, flourish, player.mascot.effect)
 
         self._draw_form(player.frame(), mrect, st.white, st.glow)
 
@@ -593,18 +660,19 @@ class MascotView(NSView):
 class RecordingOverlay:
     """Manages the floating mascot window.
 
-    Two reasons to be on screen: a recording (show/hide, `_visible`) and an
-    evolution (play_evolution, `_evolving`), which plays only while not
-    recording and gives way the moment a recording starts."""
+    Two reasons to be on screen: a recording (show/hide, `_visible`), and the
+    Thunder Stone's evolution when no recording is on (play_evolution,
+    `_evolving`), which gives way the moment a recording starts. The evolution
+    10 s into a recording is the view's own business (MascotView.step)."""
 
-    def __init__(self, mascot=DEFAULT_MASCOT):
+    def __init__(self, start_as=DEFAULT_MASCOT):
         self._window = None
         self._view = None
         self._timer = None
         self._visible = False
         self._rebuilt_this_show = False
-        self._mascot_name = mascot
-        self._evolving = False
+        self._start_as = start_as    # what every recording starts as
+        self._evolving = False       # the Thunder Stone's show, outside a recording
         self._evo_token = 0          # bumped on every start/cut, so a stale end timer is a no-op
         self._evo_names = None       # (from, to) of the evolution on screen
         self._evo_seconds = EVOLUTION_SECONDS
@@ -638,7 +706,7 @@ class RecordingOverlay:
 
         self._view = MascotView.alloc().initWithFrame_(
             NSRect(NSPoint(0, 0), frame.size))
-        self._view.use_mascot(self._mascot_name)
+        self._view.use_mascot(self._start_as)
         self._window.setContentView_(self._view)
 
     def _raise_level(self):
@@ -744,13 +812,15 @@ class RecordingOverlay:
             self._view.begin_evolution(*self._evo_names, seconds=self._evo_seconds)
             self._view._evo_t = evo_t
         else:
-            self._view._level = 0.0
-            self._view._smooth = 0.0
-            self._view._elapsed = 0.0
+            self._view.start_recording(*self._recording_plan())
         self._present()
         _log("rebuild %s" % ("succeeded — mascot is on screen"
                              if self._is_onscreen() else
                              "FAILED — still off screen after rebuild"))
+
+    def _recording_plan(self):
+        """(start mascot, what it evolves into 10 s in, or None)."""
+        return self._start_as, EVOLUTIONS.get(self._start_as)
 
     def show(self):
         if self._visible:
@@ -760,13 +830,14 @@ class RecordingOverlay:
             _log(f"_show_on_main (thread={threading.current_thread().name})")
             self._ensure_window()
             if self._evolving:
-                # A recording beats the evolution: cut straight to the normal
-                # recording overlay, already showing the new form (#1169).
+                # A recording beats the Thunder Stone's show: cut straight to
+                # the normal recording overlay (#1169).
                 _log("evolution: cut short by a recording")
                 self._cancel_evolution()
-            self._view._level = 0.0
-            self._view._smooth = 0.0
-            self._view._elapsed = 0.0   # restart the fill ramp each recording
+            # Every recording starts fresh: its start mascot, the clock at zero
+            # (fill ramp and the 10 s evolution), nothing left of an earlier
+            # recording that ended mid-animation.
+            self._view.start_recording(*self._recording_plan())
             self._present()
             self._visible = True
             self._rebuilt_this_show = False
@@ -787,6 +858,8 @@ class RecordingOverlay:
             _log("_hide_on_main")
             if self._evolving:
                 self._cancel_evolution()
+            elif self._view is not None:
+                self._view.end_evolution()   # a recording that ended mid-animation
             if self._timer:
                 self._timer.invalidate()
                 self._timer = None
@@ -811,11 +884,12 @@ class RecordingOverlay:
 
     @property
     def evolving(self):
+        """The Thunder Stone's show is on (outside a recording)."""
         return self._evolving
 
     @property
-    def mascot(self):
-        return self._mascot_name
+    def start_as(self):
+        return self._start_as
 
     # --- mascots and evolution (#1169) ------------------------------------
     @staticmethod
@@ -827,31 +901,42 @@ class RecordingOverlay:
             from PyObjCTools import AppHelper
             AppHelper.callAfter(fn, *args)
 
-    def set_mascot(self, name):
-        """Switch to another mascot, with no animation (Devolve to Pikachu)."""
+    def _keep_cache(self):
+        """Cache only the mascots a recording can now show."""
+        keep = {self._start_as, EVOLUTIONS.get(self._start_as)}
+        _forget_mascots({k for k in keep if k})
+
+    def set_start_mascot(self, name):
+        """What every recording starts as (Devolve to Pikachu: the default).
+        A recording already on keeps its mascot; the next one starts as `name`."""
         def _set_on_main():
             if self._evolving:
                 self._finish_evolution(self._evo_token)
-            self._mascot_name = name
-            if self._view is not None:
+            self._start_as = name
+            if self._view is not None and not self._visible:
                 self._view.use_mascot(name)
-            _forget_mascots({name})
-            _log(f"mascot: now {name}")
+            self._keep_cache()
+            _log(f"mascot: recordings start as {name}")
         self._on_main(_set_on_main)
 
     def play_evolution(self, from_name, to_name, seconds=EVOLUTION_SECONDS):
-        """Show the overlay for `seconds`, play the evolution, then hide.
+        """The Thunder Stone: from now on every recording starts as `to_name`,
+        and the evolution plays at once.
 
-        Mid-recording there is no stage for it: the recording overlay just
-        switches to the new form. The new form is the mascot from now on."""
+        During a recording it plays in place on the recording overlay (unless
+        the form is already `to_name` or evolving). Otherwise the overlay shows
+        for `seconds`, plays it, and hides."""
         def _evolve_on_main():
-            self._mascot_name = to_name
+            self._start_as = to_name
             if self._visible:
-                _log(f"evolution: {from_name} -> {to_name} during a recording, no show")
-                self._view.use_mascot(to_name)
-                _forget_mascots({to_name})
+                v = self._view
+                if v.evolving() or v.mascot_name() != from_name:
+                    _log(f"evolution: Thunder Stone during a recording already {to_name}")
+                    return
+                _log(f"evolution: {from_name} -> {to_name}, Thunder Stone, in the recording")
+                v.begin_evolution(from_name, to_name, seconds, in_recording=True)
                 return
-            _log(f"evolution: {from_name} -> {to_name}")
+            _log(f"evolution: {from_name} -> {to_name}, Thunder Stone")
             self._ensure_window()
             self._evo_token += 1
             token = self._evo_token
@@ -867,17 +952,17 @@ class RecordingOverlay:
         self._on_main(_evolve_on_main)
 
     def _cancel_evolution(self):
-        """Stop the evolution where it is; the new form stays. Main thread."""
+        """Stop the Thunder Stone's show where it is. Main thread."""
         self._evolving = False
         self._evo_token += 1
         if self._view is not None:
             self._view.end_evolution()
-            self._view.use_mascot(self._mascot_name)
-        _forget_mascots({self._mascot_name})
+            self._view.use_mascot(self._start_as)
+        self._keep_cache()
 
     def _finish_evolution(self, token):
-        """The evolution's end timer. Hides the overlay unless a recording took
-        it over (that bumped the token, so this one is stale). Main thread."""
+        """The show's end timer. Hides the overlay unless a recording took it
+        over (that bumped the token, so this one is stale). Main thread."""
         if token != self._evo_token or not self._evolving:
             return
         self._cancel_evolution()

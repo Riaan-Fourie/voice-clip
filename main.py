@@ -163,10 +163,12 @@ class VoiceClipApp(rumps.App):
             quit_button=None,
         )
         _log("init: creating overlay")
-        # Pikachu or, once evolved, Raichu (#1169). A settings read that fails
-        # is just defaults, so this never stops the app from starting.
-        mascot_progress = mascots.current()
-        self.overlay = RecordingOverlay(mascot=mascot_progress.stage)
+        # What every recording starts as (#1169): Pikachu, which evolves into
+        # Raichu 10 s into a recording, or Raichu after the Thunder Stone. A
+        # settings read that fails is just defaults, so this never stops the
+        # app from starting.
+        mascot_stage = mascots.current()
+        self.overlay = RecordingOverlay(start_as=mascot_stage)
         _log("init: creating recorder")
         settings = load_settings()
         mic_pref = settings.get("mic_preference", DEFAULT_MIC_PREFERENCE)
@@ -234,18 +236,15 @@ class VoiceClipApp(rumps.App):
             item.state = 1 if mode == transition_mode else 0
             self._transition_items[mode] = item
             transition_menu.add(item)
-        # Mascot submenu (#1169): a greyed progress line, then Evolve (enabled
-        # while Pikachu) and Devolve (enabled while Raichu). One click each, no
-        # confirmation.
-        self._mascot_progress_item = rumps.MenuItem(
-            mascots.progress_label(mascot_progress), callback=None)
+        # Mascot submenu (#1169): Evolve (enabled while recordings start as
+        # Pikachu) and Devolve (enabled while they start as Raichu). One click
+        # each, no confirmation; the other item is greyed out.
         self._evolve_item = rumps.MenuItem(mascots.EVOLVE_LABEL, callback=self._on_evolve)
         self._devolve_item = rumps.MenuItem(mascots.DEVOLVE_LABEL, callback=self._on_devolve)
         mascot_menu = rumps.MenuItem("Mascot")
-        mascot_menu.add(self._mascot_progress_item)
         mascot_menu.add(self._evolve_item)
         mascot_menu.add(self._devolve_item)
-        self._refresh_mascot_menu(mascot_progress)
+        self._refresh_mascot_menu(mascot_stage)
         self.menu = [
             rumps.MenuItem("Status: Ready", callback=None),
             None,  # separator
@@ -601,7 +600,6 @@ class VoiceClipApp(rumps.App):
             self._notify("Copied to Clipboard", text[:100])
             threading.Timer(3.0, self._reset_status).start()
             if any(c.isalnum() for c in text):
-                self._count_dictation()
                 self._room_check()
         else:
             self._set_status("No speech detected")
@@ -610,65 +608,40 @@ class VoiceClipApp(rumps.App):
 
     # --- mascot evolution (#1169) -------------------------------------------
 
-    def _count_dictation(self):
-        """Count a dictation toward Pikachu's evolution, and evolve on the one
-        that reaches the threshold. Runs after the paste, on the transcribe
-        thread. Never raises: the dictation is already pasted."""
-        try:
-            progress, evolved = mascots.apply(mascots.count_dictation)
-        except Exception as e:
-            log.error(f"Mascot count failed: {e}", exc_info=True)
-            _log(f"Mascot count failed: {e}")
-            return
-        self._on_main(self._refresh_mascot_menu, progress)
-        if evolved:
-            log.info(f"Pikachu evolves into Raichu at dictation {progress.count}")
-            _log(f"mascot: Pikachu evolves into Raichu at dictation {progress.count}")
-            self.overlay.play_evolution(mascots.PIKACHU, mascots.RAICHU)
-
     def _on_evolve(self, _sender=None):
-        """Menu: Evolve to Raichu (Thunder Stone) — now, whatever the count,
-        with the evolution animation."""
+        """Menu: Evolve to Raichu (Thunder Stone). Every recording starts as
+        Raichu from now on, and the evolution plays at once."""
         try:
-            progress, changed = mascots.apply(mascots.evolve_now)
+            stage, changed = mascots.apply(mascots.evolve_now)
         except Exception as e:  # an exception must never escape into the run loop
             log.error(f"Evolve failed: {e}", exc_info=True)
             return
-        self._refresh_mascot_menu(progress)
+        self._refresh_mascot_menu(stage)
         if changed:
-            log.info("Evolve to Raichu (Thunder Stone)")
-            _log("mascot: Thunder Stone, Pikachu evolves into Raichu")
+            log.info("Evolve to Raichu (Thunder Stone): recordings start as Raichu")
+            _log("mascot: Thunder Stone, recordings start as Raichu")
             self.overlay.play_evolution(mascots.PIKACHU, mascots.RAICHU)
 
     def _on_devolve(self, _sender=None):
-        """Menu: Devolve to Pikachu — at once, no animation. The next evolution
-        is the Thunder Stone or another 1,000 dictations from here."""
+        """Menu: Devolve to Pikachu. Back to the default: every recording
+        starts as Pikachu and evolves 10 s in. No animation."""
         try:
-            progress, changed = mascots.apply(mascots.devolve)
+            stage, changed = mascots.apply(mascots.devolve)
         except Exception as e:  # an exception must never escape into the run loop
             log.error(f"Devolve failed: {e}", exc_info=True)
             return
-        self._refresh_mascot_menu(progress)
+        self._refresh_mascot_menu(stage)
         if changed:
-            log.info(f"Devolved to Pikachu; evolves again at {progress.evolve_at}")
-            _log(f"mascot: devolved to Pikachu, evolves again at dictation {progress.evolve_at}")
-            self.overlay.set_mascot(mascots.PIKACHU)
+            log.info("Devolve to Pikachu: recordings start as Pikachu, evolving at 10 s")
+            _log("mascot: devolved, recordings start as Pikachu")
+            self.overlay.set_start_mascot(mascots.PIKACHU)
 
-    def _refresh_mascot_menu(self, progress):
-        """Show the progress line, and enable the one action that applies (a
-        rumps item with no callback is greyed out). Main thread."""
-        state = mascots.menu_state(progress)
-        self._mascot_progress_item.title = state.progress
+    def _refresh_mascot_menu(self, stage):
+        """Enable the one action that applies; a rumps item with no callback is
+        greyed out. Main thread."""
+        state = mascots.menu_state(stage)
         self._evolve_item.set_callback(self._on_evolve if state.evolve_enabled else None)
         self._devolve_item.set_callback(self._on_devolve if state.devolve_enabled else None)
-
-    @staticmethod
-    def _on_main(fn, *args):
-        """Run fn on the main thread: menus are AppKit, AppKit is main-thread only."""
-        if threading.current_thread() is threading.main_thread():
-            fn(*args)
-        else:
-            AppHelper.callAfter(fn, *args)
 
     def _room_check(self):
         """Auto mic (#767): score the room on the MacBook mic and pick the mic

@@ -16,6 +16,13 @@ Headless by design — no real windows, so this runs anywhere.
 import overlay
 
 
+class _FreshView:
+    """The view a rebuild makes; the overlay restarts the recording on it."""
+
+    def start_recording(self, *args):
+        self.started = args
+
+
 def _overlay(visible=True, onscreen=False, rebuilt=False):
     """A RecordingOverlay with every AppKit touchpoint stubbed out."""
     o = overlay.RecordingOverlay()
@@ -29,7 +36,7 @@ def _overlay(visible=True, onscreen=False, rebuilt=False):
     o._present = lambda: o.calls.append("present")
     # the rebuild path resets the view's animation state
     o._rebuild_window = lambda: (o.calls.append("rebuild"),
-                                 setattr(o, "_view", type("V", (), {})()))[0]
+                                 setattr(o, "_view", _FreshView()))[0]
     return o
 
 

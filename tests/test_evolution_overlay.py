@@ -1,7 +1,8 @@
 """The evolution on screen (Jarvis #1169): the overlay's state machine, the
-animation timeline, both mascots' assets, and the real drawing code rendered
-offscreen. No window is ever put on screen here: window creation, presenting
-and AppKit timers are stubbed, and drawing goes into an in-memory bitmap."""
+10 s evolution inside a recording, the animation timeline, both mascots'
+assets, and the real drawing code rendered offscreen. No window is ever put on
+screen here: window creation, presenting and AppKit timers are stubbed, and
+drawing goes into an in-memory bitmap."""
 
 import json
 import math
@@ -23,15 +24,32 @@ class FakeView:
     def __init__(self):
         self.calls = []
         self._evo_t = 0.0
+        self._name = None
+        self._evolving = False
 
     def use_mascot(self, name):
+        self._name = name
         self.calls.append(("use_mascot", name))
 
-    def begin_evolution(self, a, b, seconds=overlay.EVOLUTION_SECONDS):
-        self.calls.append(("begin_evolution", a, b))
+    def start_recording(self, start_as, evolve_to=None, evolve_at=overlay.EVOLVE_AFTER_SECONDS):
+        self._name = start_as
+        self._evolving = False
+        self.calls.append(("start_recording", start_as, evolve_to))
+
+    def begin_evolution(self, a, b, seconds=overlay.EVOLUTION_SECONDS, in_recording=False):
+        self._name = b
+        self._evolving = True
+        self.calls.append(("begin_evolution", a, b, in_recording))
 
     def end_evolution(self):
+        self._evolving = False
         self.calls.append(("end_evolution",))
+
+    def evolving(self):
+        return self._evolving
+
+    def mascot_name(self):
+        return self._name
 
 
 class FakeWindow:
@@ -63,14 +81,14 @@ def later(monkeypatch):
 @pytest.fixture
 def ov(later):
     """A RecordingOverlay whose window, view and presenting are all fakes."""
-    o = overlay.RecordingOverlay(mascot="pikachu")
+    o = overlay.RecordingOverlay(start_as="pikachu")
     o.presented = 0
 
     def ensure():
         if o._window is None:
             o._window = FakeWindow()
             o._view = FakeView()
-            o._view.use_mascot(o._mascot_name)
+            o._view.use_mascot(o._start_as)
 
     def present():
         o.presented += 1
@@ -83,62 +101,100 @@ def ov(later):
 
 
 def _end_timer(later):
-    """The callLater that ends the evolution (the other is the on-screen probe)."""
+    """The callLater that ends the Thunder Stone's show (the other is the probe)."""
     ends = [(d, fn, a) for (d, fn, a) in later if fn.__name__ == "_finish_evolution"]
     assert len(ends) == 1
     return ends[0]
 
 
-# --- the state machine --------------------------------------------------------
+# --- the overlay's state machine -------------------------------------------------
 
-class TestEvolutionStateMachine:
-    def test_evolution_shows_then_hides_after_three_seconds(self, ov, later):
+class TestOverlayStateMachine:
+    def test_every_recording_starts_as_pikachu_evolving_into_raichu(self, ov, later):
+        ov.show()
+        assert ov._view.calls[-1] == ("start_recording", "pikachu", "raichu")
+        ov.hide()
+        ov.show()
+        assert ov._view.calls[-1] == ("start_recording", "pikachu", "raichu")
+
+    def test_after_the_thunder_stone_recordings_start_as_raichu(self, ov, later):
+        ov.play_evolution("pikachu", "raichu")
+        _end_timer(later)[1](*_end_timer(later)[2])
+        ov.show()
+        assert ov._view.calls[-1] == ("start_recording", "raichu", None)
+
+    def test_after_devolve_recordings_start_as_pikachu_again(self, ov, later):
+        ov.play_evolution("pikachu", "raichu")
+        ov.set_start_mascot("pikachu")
+        ov.show()
+        assert ov._view.calls[-1] == ("start_recording", "pikachu", "raichu")
+
+    def test_thunder_stone_when_idle_shows_then_hides_after_three_seconds(self, ov, later):
         ov.play_evolution("pikachu", "raichu")
         assert ov.evolving and not ov.visible
-        assert ov.mascot == "raichu"
-        assert ("begin_evolution", "pikachu", "raichu") in ov._view.calls
+        assert ov.start_as == "raichu"
+        assert ("begin_evolution", "pikachu", "raichu", False) in ov._view.calls
         assert ov.presented == 1
         delay, fn, args = _end_timer(later)
         assert delay == pytest.approx(3.0, abs=0.5)
         fn(*args)
         assert not ov.evolving
         assert ("orderOut",) in ov._window.calls
-        assert ov.mascot == "raichu"
 
-    def test_recording_mid_animation_cuts_to_the_recording_overlay(self, ov, later):
+    def test_recording_mid_show_cuts_to_the_recording_overlay(self, ov, later):
         ov.play_evolution("pikachu", "raichu")
         ov.show()
         assert ov.visible and not ov.evolving
-        assert ("end_evolution",) in ov._view.calls
-        assert ov._view.calls[-1] == ("use_mascot", "raichu")  # new mascot, recording mode
-        # the evolution's own end timer fires later: it must not hide the recording
+        assert ov._view.calls[-1] == ("start_recording", "raichu", None)
+        # the show's own end timer fires later: it must not hide the recording
         delay, fn, args = _end_timer(later)
         fn(*args)
         assert ov.visible
         assert ("orderOut",) not in ov._window.calls
 
-    def test_evolving_during_a_recording_just_switches_the_mascot(self, ov, later):
+    def test_thunder_stone_during_a_pikachu_recording_evolves_in_place(self, ov, later):
+        ov.show()
+        ov.play_evolution("pikachu", "raichu")
+        assert ov._view.calls[-1] == ("begin_evolution", "pikachu", "raichu", True)
+        assert not ov.evolving                      # no separate show, no hide timer
+        assert not [c for c in later if c[1].__name__ == "_finish_evolution"]
+
+    def test_thunder_stone_during_a_raichu_recording_does_nothing_more(self, ov, later):
+        ov.set_start_mascot("raichu")
         ov.show()
         ov._view.calls.clear()
         ov.play_evolution("pikachu", "raichu")
-        assert not ov.evolving and ov.visible
-        assert ov._view.calls == [("use_mascot", "raichu")]
-        assert not [c for c in later if c[1].__name__ == "_finish_evolution"]
+        assert ov._view.calls == []
 
-    def test_hide_during_the_animation_ends_it(self, ov, later):
+    def test_hide_during_the_show_ends_it(self, ov, later):
         ov.play_evolution("pikachu", "raichu")
         ov.hide()
         assert not ov.evolving
         assert ("orderOut",) in ov._window.calls
 
-    def test_devolve_mid_animation_ends_it_and_switches(self, ov, later):
-        ov.play_evolution("pikachu", "raichu")
-        ov.set_mascot("pikachu")
-        assert not ov.evolving
-        assert ov.mascot == "pikachu"
-        assert ov._view.calls[-1] == ("use_mascot", "pikachu")
+    def test_hide_mid_recording_evolution_leaves_the_view_clean(self, ov, later):
+        ov.show()
+        ov._view.begin_evolution("pikachu", "raichu", in_recording=True)
+        ov.hide()
+        assert not ov._view.evolving()
+        ov.show()
+        assert ov._view.calls[-1] == ("start_recording", "pikachu", "raichu")
 
-    def test_a_wedged_window_during_the_animation_is_rebuilt_and_carries_on(self, ov, later):
+    def test_devolve_mid_show_ends_it(self, ov, later):
+        ov.play_evolution("pikachu", "raichu")
+        ov.set_start_mascot("pikachu")
+        assert not ov.evolving
+        assert ov.start_as == "pikachu"
+        assert ("orderOut",) in ov._window.calls
+
+    def test_devolve_mid_recording_leaves_that_recording_alone(self, ov, later):
+        ov.set_start_mascot("raichu")
+        ov.show()
+        ov._view.calls.clear()
+        ov.set_start_mascot("pikachu")
+        assert ov._view.calls == []                 # the next recording starts as Pikachu
+
+    def test_a_wedged_window_during_the_show_is_rebuilt_and_carries_on(self, ov, later):
         ov.play_evolution("pikachu", "raichu")
         ov._view._evo_t = 0.4
         ov._is_onscreen = lambda: False
@@ -148,9 +204,93 @@ class TestEvolutionStateMachine:
             ov._view = FakeView()
         ov._rebuild_window = rebuild
         ov._verify_onscreen()
-        assert ("begin_evolution", "pikachu", "raichu") in ov._view.calls
+        assert ("begin_evolution", "pikachu", "raichu", False) in ov._view.calls
         assert ov._view._evo_t == pytest.approx(0.4)
         assert ov.presented == 2
+
+    def test_a_wedged_window_in_a_recording_is_rebuilt_with_the_10s_evolution(self, ov, later):
+        ov.show()
+        ov._is_onscreen = lambda: False
+
+        def rebuild():
+            ov._window = FakeWindow()
+            ov._view = FakeView()
+        ov._rebuild_window = rebuild
+        ov._verify_onscreen()
+        assert ov._view.calls == [("start_recording", "pikachu", "raichu")]
+
+
+# --- the 10 s evolution inside a recording, on the real view -------------------------
+
+def _recording_view(start_as="pikachu"):
+    v = overlay.MascotView.alloc().initWithFrame_(NSRect(NSPoint(0, 0), NSSize(600, 520)))
+    v.start_recording(start_as, overlay.EVOLUTIONS.get(start_as))
+    return v
+
+
+def _run(v, seconds):
+    for _ in range(int(round(seconds * 30))):
+        v.step(1 / 30)
+
+
+class TestEvolveAfterTenSeconds:
+    def test_threshold_is_ten_seconds(self):
+        assert overlay.EVOLVE_AFTER_SECONDS == 10.0
+
+    def test_a_recording_shorter_than_ten_seconds_never_evolves(self):
+        v = _recording_view()
+        _run(v, 9.9)
+        assert not v.evolving() and v.mascot_name() == "pikachu"
+
+    def test_at_ten_seconds_the_evolution_plays_in_the_recording(self):
+        v = _recording_view()
+        _run(v, 10.1)
+        assert v.evolving() and v._evo_in_recording
+
+    def test_then_raichu_for_the_rest_of_the_recording(self):
+        v = _recording_view()
+        _run(v, 10.0 + overlay.EVOLUTION_SECONDS + 0.2)
+        assert not v.evolving() and v.mascot_name() == "raichu"
+        _run(v, 30)                                    # and it stays Raichu
+        assert not v.evolving() and v.mascot_name() == "raichu"
+
+    def test_raichu_keeps_animating_after_taking_over(self):
+        v = _recording_view()
+        _run(v, 13.5)
+        first = v._player.idx
+        _run(v, 0.5)
+        assert v._player.idx != first
+
+    def test_the_next_recording_starts_as_pikachu_again(self):
+        v = _recording_view()
+        _run(v, 15)
+        v.start_recording("pikachu", "raichu")
+        assert v.mascot_name() == "pikachu" and not v.evolving()
+        assert v._elapsed == 0.0
+        _run(v, 9.9)
+        assert v.mascot_name() == "pikachu"
+
+    def test_a_recording_cut_mid_animation_leaves_the_next_one_clean(self):
+        v = _recording_view()
+        _run(v, 11.0)                                  # mid-animation
+        assert v.evolving()
+        v.end_evolution()                              # hide()
+        v.start_recording("pikachu", "raichu")         # next show()
+        assert not v.evolving() and v.mascot_name() == "pikachu"
+        assert v._evo_t == 0.0 and not v._evo_in_recording
+        _run(v, 5)
+        assert not v.evolving() and v.mascot_name() == "pikachu"
+
+    def test_started_as_raichu_it_never_evolves(self):
+        v = _recording_view("raichu")
+        _run(v, 20)
+        assert not v.evolving() and v.mascot_name() == "raichu"
+
+    def test_it_evolves_once_per_recording(self):
+        v = _recording_view()
+        _run(v, 14)
+        _run(v, 20)
+        assert not v.evolving() and v._evolve_at is None
 
 
 # --- the timeline -------------------------------------------------------------
@@ -302,10 +442,14 @@ class TestDrawing:
         far = np.hypot(xs - cx, ys - cy).max()
         assert far < 2.0 * overlay.MASCOT_SIZE, far
 
-    def test_every_moment_of_the_evolution_draws_and_stays_bounded(self):
+    @pytest.mark.parametrize("in_recording", [False, True])
+    def test_every_moment_of_the_evolution_draws_and_stays_bounded(self, in_recording):
         v = overlay.MascotView.alloc().initWithFrame_(NSRect(NSPoint(0, 0), NSSize(W, H)))
         v.use_mascot("pikachu")
-        v.begin_evolution("pikachu", "raichu")
+        if in_recording:                     # loud, 10 s in: the live lightning keeps going
+            v.setLevel_(1.0)
+            v._elapsed = 10.0
+        v.begin_evolution("pikachu", "raichu", in_recording=in_recording)
         assert v.evolving()
         lit_frames = 0
         for i in range(int(overlay.EVOLUTION_SECONDS * 30)):
@@ -320,3 +464,14 @@ class TestDrawing:
         assert lit_frames >= 14
         v.end_evolution()
         assert not v.evolving()
+
+    def test_lightning_keeps_going_through_an_evolution_in_a_recording(self):
+        """Mid-flicker, a loud voice still throws bolts around the silhouette."""
+        v = overlay.MascotView.alloc().initWithFrame_(NSRect(NSPoint(0, 0), NSSize(W, H)))
+        v.start_recording("pikachu", "raichu")
+        v.setLevel_(1.0)
+        _run(v, 11.0)                          # 1 s into the evolution: white silhouettes
+        assert v.evolving()
+        img = _render(v)
+        yellow = (img[..., 0] > 200) & (img[..., 1] > 150) & (img[..., 2] < 120) & (img[..., 3] > 100)
+        assert yellow.sum() > 2000, yellow.sum()
