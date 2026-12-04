@@ -131,7 +131,7 @@ class TestEvolutionStateMachine:
         assert not ov.evolving
         assert ("orderOut",) in ov._window.calls
 
-    def test_back_to_pikachu_mid_animation_ends_it_and_switches(self, ov, later):
+    def test_devolve_mid_animation_ends_it_and_switches(self, ov, later):
         ov.play_evolution("pikachu", "raichu")
         ov.set_mascot("pikachu")
         assert not ov.evolving

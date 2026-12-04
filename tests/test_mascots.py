@@ -14,12 +14,12 @@ from mascots import (
     RAICHU,
     Progress,
     apply,
-    back_to_pikachu,
     count_dictation,
+    devolve,
+    evolve_now,
     from_settings,
     into_settings,
     menu_state,
-    use_thunder_stone,
 )
 
 
@@ -66,17 +66,17 @@ class TestThreshold:
         assert evolved and p.stage == RAICHU
 
 
-class TestThunderStoneAndBack:
+class TestEvolveAndDevolve:
     def test_thunder_stone_evolves_at_any_count(self):
-        p, changed = use_thunder_stone(Progress(count=3))
+        p, changed = evolve_now(Progress(count=3))
         assert changed and p.stage == RAICHU and p.count == 3
 
     def test_thunder_stone_on_raichu_does_nothing(self):
         before = Progress(count=3, stage=RAICHU)
-        assert use_thunder_stone(before) == (before, False)
+        assert evolve_now(before) == (before, False)
 
-    def test_back_to_pikachu_rearms_another_thousand(self):
-        p, changed = back_to_pikachu(Progress(count=1234, stage=RAICHU))
+    def test_devolve_rearms_another_thousand_from_the_devolve(self):
+        p, changed = devolve(Progress(count=1234, stage=RAICHU))
         assert changed and p.stage == PIKACHU
         assert p.count == 1234                 # lifetime count is kept
         assert p.evolve_at == 1234 + EVOLVE_EVERY
@@ -84,17 +84,40 @@ class TestThunderStoneAndBack:
         p, evolved = count_dictation(p)
         assert not evolved and p.stage == PIKACHU
 
-    def test_back_then_another_thousand_evolves_again(self):
-        p, _ = back_to_pikachu(Progress(count=1234, stage=RAICHU))
+    def test_devolve_then_another_thousand_evolves_again(self):
+        p, _ = devolve(Progress(count=1234, stage=RAICHU))
         for _ in range(EVOLVE_EVERY - 1):
             p, evolved = count_dictation(p)
             assert not evolved
         p, evolved = count_dictation(p)
         assert evolved and p.stage == RAICHU and p.count == 2234
 
-    def test_back_on_pikachu_does_nothing(self):
+    def test_devolve_on_pikachu_does_nothing(self):
         before = Progress(count=5)
-        assert back_to_pikachu(before) == (before, False)
+        assert devolve(before) == (before, False)
+
+    def test_devolve_after_reaching_a_thousand_never_re_evolves_next(self):
+        """Evolved by the count, devolved at once: the count is still past
+        1,000, and the next dictations must not evolve it straight back."""
+        p, evolved = count_dictation(Progress(count=999))
+        assert evolved
+        p, _ = devolve(p)
+        for _ in range(50):
+            p, evolved = count_dictation(p)
+            assert not evolved and p.stage == PIKACHU
+
+    def test_thunder_stone_after_a_devolve_evolves_at_once(self):
+        p, _ = devolve(Progress(count=1234, stage=RAICHU))
+        p, changed = evolve_now(p)
+        assert changed and p.stage == RAICHU
+
+    def test_devolve_is_available_however_raichu_came_about(self):
+        by_count, _ = count_dictation(Progress(count=999))
+        by_stone, _ = evolve_now(Progress(count=3))
+        for p in (by_count, by_stone):
+            assert menu_state(p).devolve_enabled
+            q, changed = devolve(p)
+            assert changed and q.stage == PIKACHU
 
 
 class TestSettingsShape:
@@ -144,15 +167,15 @@ class TestPersistence:
         assert again.stage == RAICHU and again.count == 1000
         assert utils.load_settings()["mic_preference"] == "macbook"
 
-    def test_back_to_pikachu_survives_a_restart(self):
+    def test_devolve_survives_a_restart(self):
         utils.save_settings({"dictation_count": 1500, "mascot_stage": "raichu"})
-        apply(back_to_pikachu)
+        apply(devolve)
         again = mascots.current()
         assert again.stage == PIKACHU and again.evolve_at == 2500
 
     def test_no_change_writes_nothing(self):
         writes = []
-        apply(back_to_pikachu, load=lambda: {}, save=writes.append)
+        apply(devolve, load=lambda: {}, save=writes.append)
         assert writes == []
 
     def test_concurrent_counts_are_not_lost(self):
@@ -171,24 +194,24 @@ class TestMenu:
     def test_pikachu_progress_line_matches_the_brief(self):
         m = menu_state(Progress(count=312))
         assert m.progress == "Pikachu: 312 / 1,000 dictations to evolve"
-        assert m.thunder_stone_shown and not m.back_shown
+        assert m.evolve_enabled and not m.devolve_enabled
 
-    def test_raichu_offers_back_and_hides_the_stone(self):
+    def test_raichu_enables_devolve_and_greys_out_evolve(self):
         m = menu_state(Progress(count=1234, stage=RAICHU))
         assert m.progress == "Raichu: evolved (1,234 dictations)"
-        assert m.back_shown and not m.thunder_stone_shown
+        assert m.devolve_enabled and not m.evolve_enabled
 
-    def test_after_back_the_progress_restarts_at_zero(self):
-        p, _ = back_to_pikachu(Progress(count=1234, stage=RAICHU))
+    def test_after_devolve_the_progress_restarts_at_zero(self):
+        p, _ = devolve(Progress(count=1234, stage=RAICHU))
         assert menu_state(p).progress == "Pikachu: 0 / 1,000 dictations to evolve"
         p, _ = count_dictation(p)
         assert menu_state(p).progress == "Pikachu: 1 / 1,000 dictations to evolve"
 
-    def test_thunder_stone_early_then_back_restarts_at_zero(self):
-        p, _ = use_thunder_stone(Progress(count=40))
-        p, _ = back_to_pikachu(p)
+    def test_thunder_stone_early_then_devolve_restarts_at_zero(self):
+        p, _ = evolve_now(Progress(count=40))
+        p, _ = devolve(p)
         assert menu_state(p).progress == "Pikachu: 0 / 1,000 dictations to evolve"
 
     def test_labels(self):
-        assert mascots.THUNDER_STONE_LABEL == "Use a Thunder Stone (evolve now)"
-        assert mascots.BACK_LABEL == "Back to Pikachu"
+        assert mascots.EVOLVE_LABEL == "Evolve to Raichu (Thunder Stone)"
+        assert mascots.DEVOLVE_LABEL == "Devolve to Pikachu"

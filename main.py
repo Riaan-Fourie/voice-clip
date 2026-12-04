@@ -234,18 +234,17 @@ class VoiceClipApp(rumps.App):
             item.state = 1 if mode == transition_mode else 0
             self._transition_items[mode] = item
             transition_menu.add(item)
-        # Mascot submenu (#1169): a greyed progress line, then the one action
-        # that applies — evolve now (Pikachu) or go back (Raichu).
+        # Mascot submenu (#1169): a greyed progress line, then Evolve (enabled
+        # while Pikachu) and Devolve (enabled while Raichu). One click each, no
+        # confirmation.
         self._mascot_progress_item = rumps.MenuItem(
             mascots.progress_label(mascot_progress), callback=None)
-        self._thunder_stone_item = rumps.MenuItem(
-            mascots.THUNDER_STONE_LABEL, callback=self._on_thunder_stone)
-        self._back_to_pikachu_item = rumps.MenuItem(
-            mascots.BACK_LABEL, callback=self._on_back_to_pikachu)
+        self._evolve_item = rumps.MenuItem(mascots.EVOLVE_LABEL, callback=self._on_evolve)
+        self._devolve_item = rumps.MenuItem(mascots.DEVOLVE_LABEL, callback=self._on_devolve)
         mascot_menu = rumps.MenuItem("Mascot")
         mascot_menu.add(self._mascot_progress_item)
-        mascot_menu.add(self._thunder_stone_item)
-        mascot_menu.add(self._back_to_pikachu_item)
+        mascot_menu.add(self._evolve_item)
+        mascot_menu.add(self._devolve_item)
         self._refresh_mascot_menu(mascot_progress)
         self.menu = [
             rumps.MenuItem("Status: Ready", callback=None),
@@ -627,38 +626,41 @@ class VoiceClipApp(rumps.App):
             _log(f"mascot: Pikachu evolves into Raichu at dictation {progress.count}")
             self.overlay.play_evolution(mascots.PIKACHU, mascots.RAICHU)
 
-    def _on_thunder_stone(self, _sender=None):
-        """Menu: Use a Thunder Stone — evolve now, whatever the count."""
+    def _on_evolve(self, _sender=None):
+        """Menu: Evolve to Raichu (Thunder Stone) — now, whatever the count,
+        with the evolution animation."""
         try:
-            progress, changed = mascots.apply(mascots.use_thunder_stone)
+            progress, changed = mascots.apply(mascots.evolve_now)
         except Exception as e:  # an exception must never escape into the run loop
-            log.error(f"Thunder Stone failed: {e}", exc_info=True)
+            log.error(f"Evolve failed: {e}", exc_info=True)
             return
         self._refresh_mascot_menu(progress)
         if changed:
-            log.info("Thunder Stone used: Pikachu evolves into Raichu")
-            _log("mascot: Thunder Stone used, Pikachu evolves into Raichu")
+            log.info("Evolve to Raichu (Thunder Stone)")
+            _log("mascot: Thunder Stone, Pikachu evolves into Raichu")
             self.overlay.play_evolution(mascots.PIKACHU, mascots.RAICHU)
 
-    def _on_back_to_pikachu(self, _sender=None):
-        """Menu: Back to Pikachu — undo the evolution; the next is 1,000 away."""
+    def _on_devolve(self, _sender=None):
+        """Menu: Devolve to Pikachu — at once, no animation. The next evolution
+        is the Thunder Stone or another 1,000 dictations from here."""
         try:
-            progress, changed = mascots.apply(mascots.back_to_pikachu)
+            progress, changed = mascots.apply(mascots.devolve)
         except Exception as e:  # an exception must never escape into the run loop
-            log.error(f"Back to Pikachu failed: {e}", exc_info=True)
+            log.error(f"Devolve failed: {e}", exc_info=True)
             return
         self._refresh_mascot_menu(progress)
         if changed:
-            log.info("Back to Pikachu")
-            _log("mascot: back to Pikachu")
+            log.info(f"Devolved to Pikachu; evolves again at {progress.evolve_at}")
+            _log(f"mascot: devolved to Pikachu, evolves again at dictation {progress.evolve_at}")
             self.overlay.set_mascot(mascots.PIKACHU)
 
     def _refresh_mascot_menu(self, progress):
-        """Show the progress line and the one action that applies. Main thread."""
+        """Show the progress line, and enable the one action that applies (a
+        rumps item with no callback is greyed out). Main thread."""
         state = mascots.menu_state(progress)
         self._mascot_progress_item.title = state.progress
-        self._thunder_stone_item.hidden = not state.thunder_stone_shown
-        self._back_to_pikachu_item.hidden = not state.back_shown
+        self._evolve_item.set_callback(self._on_evolve if state.evolve_enabled else None)
+        self._devolve_item.set_callback(self._on_devolve if state.devolve_enabled else None)
 
     @staticmethod
     def _on_main(fn, *args):

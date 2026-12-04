@@ -834,7 +834,7 @@ class RecordingOverlay:
             AppHelper.callAfter(fn, *args)
 
     def set_mascot(self, name):
-        """Switch to another mascot, with no animation (Back to Pikachu)."""
+        """Switch to another mascot, with no animation (Devolve to Pikachu)."""
         def _set_on_main():
             if self._evolving:
                 self._finish_evolution(self._evo_token)

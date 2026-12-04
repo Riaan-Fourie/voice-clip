@@ -1,16 +1,20 @@
 """Pikachu evolves into Raichu (Jarvis #1169).
 
 Every dictation with words counts toward the evolution. At EVOLVE_EVERY
-(1,000) dictations Pikachu evolves; a Thunder Stone in the menu evolves it at
-once, and "Back to Pikachu" undoes it. Everything is kept in
+(1,000) dictations Pikachu evolves. Two menu items act at once, with no
+confirmation: "Evolve to Raichu (Thunder Stone)" whenever the mascot is
+Pikachu, and "Devolve to Pikachu" whenever it is Raichu, however it got there.
+Everything is kept in
 ~/.voice-clip/settings.json, beside the mic and transition choices:
 
     dictation_count   every dictation with words since this shipped (no backfill)
     mascot_stage      "pikachu" or "raichu"
     evolve_at         the count at which Pikachu next evolves
 
-"Back to Pikachu" moves evolve_at to the current count plus 1,000, so the next
-dictation does not evolve it straight back. The lifetime count is kept.
+Devolving moves evolve_at to the current count plus 1,000, so the next
+dictation does not evolve it straight back: it evolves again only by the
+Thunder Stone or after another 1,000 dictations from the devolve. The
+lifetime count is kept.
 
 Pure logic plus one locked read-modify-write; no AppKit, so it is tested
 headless. The overlay animation lives in overlay.py, the menu in main.py.
@@ -32,8 +36,8 @@ COUNT_KEY = "dictation_count"
 STAGE_KEY = "mascot_stage"
 EVOLVE_AT_KEY = "evolve_at"
 
-THUNDER_STONE_LABEL = "Use a Thunder Stone (evolve now)"
-BACK_LABEL = "Back to Pikachu"
+EVOLVE_LABEL = "Evolve to Raichu (Thunder Stone)"
+DEVOLVE_LABEL = "Devolve to Pikachu"
 
 
 @dataclass(frozen=True)
@@ -93,15 +97,17 @@ def count_dictation(p: Progress):
     return p, False
 
 
-def use_thunder_stone(p: Progress):
-    """Evolve now, whatever the count. Raichu already: nothing happens."""
+def evolve_now(p: Progress):
+    """The Thunder Stone: evolve now, whatever the count. Raichu already:
+    nothing happens."""
     if p.evolved:
         return p, False
     return replace(p, stage=RAICHU), True
 
 
-def back_to_pikachu(p: Progress):
-    """Undo the evolution. The next one is another EVOLVE_EVERY dictations away."""
+def devolve(p: Progress):
+    """Back to Pikachu now. The next evolution is the Thunder Stone or another
+    EVOLVE_EVERY dictations from here, never the very next dictation."""
     if not p.evolved:
         return p, False
     return replace(p, stage=PIKACHU, evolve_at=p.count + EVOLVE_EVERY), True
@@ -112,8 +118,8 @@ def back_to_pikachu(p: Progress):
 @dataclass(frozen=True)
 class MenuState:
     progress: str              # the greyed-out first line
-    thunder_stone_shown: bool  # "Use a Thunder Stone (evolve now)"
-    back_shown: bool           # "Back to Pikachu"
+    evolve_enabled: bool       # "Evolve to Raichu (Thunder Stone)"
+    devolve_enabled: bool      # "Devolve to Pikachu"
 
 
 def progress_label(p: Progress) -> str:
@@ -125,8 +131,8 @@ def progress_label(p: Progress) -> str:
 def menu_state(p: Progress) -> MenuState:
     return MenuState(
         progress=progress_label(p),
-        thunder_stone_shown=not p.evolved,
-        back_shown=p.evolved,
+        evolve_enabled=not p.evolved,
+        devolve_enabled=p.evolved,
     )
 
 
