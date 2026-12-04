@@ -35,14 +35,15 @@
 - **NSPanel** (not NSWindow) with `NonactivatingPanel` style — floats above fullscreen apps; full screen, transparent and click-through
 - Custom `NSView` subclass (`MascotView`) draws the looping mascot GIF and live cheek lightning (30fps via `NSTimer`), scaled to the mic level and the recording's length, bounded to a halo around the body (#276)
 - One folder per mascot: `assets/<name>/mascot.gif` + `anchors.json` (per-frame delay and cheek anchors, baked offline by `scripts/bake_mascot.py`, and the lightning style)
-- `play_evolution()` shows the overlay for 3 s while not recording and plays the evolution; `show()` cuts it short for a recording (#1169)
+- Every recording starts as Pikachu, which evolves into Raichu 10 s in, in place on the recording overlay (`MascotView.step`, the 30fps tick); `start_recording()` resets it each recording (#1169)
+- `play_evolution()` (the Thunder Stone) plays the evolution at once: in place during a recording, otherwise on its own for 3 s; `show()` cuts that short for a recording
 - Collection behavior: `canJoinAllSpaces | fullScreenAuxiliary | stationary`
 - Show/hide/evolve dispatched to main thread via `AppHelper.callAfter`
 
-### mascots.py — Mascot Evolution State
-- Pure logic, no AppKit: the dictation count, Pikachu or Raichu, and when Pikachu next evolves (1,000 dictations)
-- Kept in `~/.voice-clip/settings.json` (`dictation_count`, `mascot_stage`, `evolve_at`) through one locked read-modify-write
-- `menu_state()` gives the Mascot submenu's progress line and which action is enabled (Evolve while Pikachu, Devolve while Raichu)
+### mascots.py — Mascot Choice
+- Pure logic, no AppKit: what every recording starts as, Pikachu (the default, evolving at 10 s) or Raichu (after the Thunder Stone)
+- Kept in `~/.voice-clip/settings.json` as `mascot_stage` through one locked read-modify-write
+- `menu_state()` gives which Mascot menu item is enabled (Evolve while Pikachu, Devolve while Raichu)
 
 ### utils.py — Shared Utilities
 - Shared `_log()` function used by all modules for direct file logging
@@ -87,15 +88,14 @@ Main Thread (NSApplication run loop)
 ├── CGEventTap callback (hotkey.py)
 │   ├── on_press  → starts recorder, shows overlay
 │   └── on_release → stops recorder, hides overlay, spawns transcription thread
-├── NSTimer (30fps) → overlay mascot + lightning animation
-├── AppHelper.callAfter → overlay show/hide/evolution dispatch, Mascot menu refresh
-├── AppHelper.callLater → end of the evolution animation (token-checked)
+├── NSTimer (30fps) → overlay mascot + lightning animation, and the 10 s evolution
+├── AppHelper.callAfter → overlay show/hide/evolution dispatch
+├── AppHelper.callLater → end of the Thunder Stone's 3 s show (token-checked)
 └── rumps event handling (menubar clicks, notifications)
 
 Background Threads (daemon)
 ├── Transcription thread (_do_transcribe)
 │   └── mlx_whisper.transcribe() → clipboard write (hops to main) → simulated Cmd+V paste
-│       → mascots.apply(count_dictation) → overlay.play_evolution() on the 1,000th
 ├── Retry thread (_do_retry)
 ├── Hotkey watchdog (re-enables CGEventTap every 30s)
 └── Timer threads (3s status reset after transcription)
@@ -122,7 +122,7 @@ Key constraint: all AppKit/NSPanel operations must run on the main thread. The o
 - py2app setup: `setup_app.py`
 
 ### Runtime Files
-- Settings, incl. the mascot's evolution: `~/.voice-clip/settings.json`
+- Settings, incl. the mascot choice: `~/.voice-clip/settings.json`
 - Logs: `~/.voice-clip/voiceclip-debug.log`
 - Failed recordings: `~/.voice-clip/failed/`
 - PID lock: `~/.voice-clip/voiceclip.pid`

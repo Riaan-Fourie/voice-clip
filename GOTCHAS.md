@@ -225,9 +225,16 @@
   then fill white with `NSCompositingOperationSourceAtop`, which paints only where
   the frame is opaque. A shadow set before the layer (`CGContextSetShadowWithColor`,
   offset 0) becomes a glow that follows the outline
-- **The evolution must never hide a recording.** It ends on an `AppHelper.callLater`
-  timer, and a recording can start before that fires. Every start or cut bumps
-  `_evo_token`; the end timer carries its token and does nothing if it is stale
+- **The 10 s evolution runs on the view's own clock, never a timer.**
+  `MascotView.step()` (the overlay's 30 fps `NSTimer` tick) adds to `_elapsed`
+  and starts the evolution when it reaches `EVOLVE_AFTER_SECONDS`, then hands
+  over to Raichu when the animation ends. `show()` calls `start_recording()`,
+  which clears any evolution left by a recording that ended mid-animation and
+  resets the clock, so nothing can carry over to the next recording
+- **The Thunder Stone's show must never hide a recording.** Outside a recording
+  it ends on an `AppHelper.callLater` timer, and a recording can start before
+  that fires. Every start or cut bumps `_evo_token`; the end timer carries its
+  token and does nothing if it is stale
 - The bolts point away from the middle of the mascot's square (Pikachu, #273). On
   Raichu, whose cheeks sit high in the frame, that sends every bolt up, so its
   `anchors.json` sets `"fan": "sideways"`
